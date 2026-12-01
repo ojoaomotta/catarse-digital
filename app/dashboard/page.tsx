@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
 import { createClient } from "@supabase/supabase-js";
+import { getPhotoAlbumStats, normalizePhotoAlbum } from "@/app/lib/photo-album";
 
 const supabase = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL || "https://ltvqklvtoufhracpwmor.supabase.co",
@@ -74,6 +75,7 @@ export default function Dashboard() {
     }
 
     const currentStepIndex = STEPS.findIndex(s => s.status === user.status);
+    const albumStats = getPhotoAlbumStats(normalizePhotoAlbum(user.photo_album));
 
     return (
         <div className="min-h-screen w-full bg-catarse-moss relative flex flex-col">
@@ -124,7 +126,7 @@ export default function Dashboard() {
 
                         if (step.status === "Finalizado" && isCurrent) {
                             const hasVideo = user.has_video !== false;
-                            const hasPhotos = user.has_photos === true || (Array.isArray(user.photo_album) && user.photo_album.length > 0);
+                            const hasPhotos = user.has_photos === true || albumStats.total > 0;
 
                             if (hasVideo) {
                                 return (
@@ -204,8 +206,16 @@ export default function Dashboard() {
                 {(() => {
                     const showBriefing = user.briefing_enabled !== false;
                     const showExtras = user.extras_enabled !== false;
-                    const showPhotos = user.has_photos === true || (Array.isArray(user.photo_album) && user.photo_album.length > 0);
-                    const photoCount = Array.isArray(user.photo_album) ? user.photo_album.length : 0;
+                    const showPhotos = user.has_photos === true || albumStats.total > 0;
+
+                    let photoCountLabel = "";
+                    if (albumStats.originals > 0 && albumStats.edited > 0) {
+                        photoCountLabel = `${albumStats.originals} orig. · ${albumStats.edited} edit.`;
+                    } else if (albumStats.edited > 0) {
+                        photoCountLabel = `${albumStats.edited} editadas`;
+                    } else if (albumStats.originals > 0) {
+                        photoCountLabel = `${albumStats.originals} originais`;
+                    }
 
                     let baseCardClass = "border border-white/10 p-6 rounded text-left hover:bg-white/5 transition-all duration-300 group relative overflow-hidden flex flex-col justify-between";
 
@@ -223,16 +233,16 @@ export default function Dashboard() {
                                             <span className="text-catarse-gold text-xs uppercase tracking-widest group-hover:translate-x-1 transition-transform relative z-10 flex items-center gap-1.5 font-bold">
                                                 📷 Galeria Fotográfica
                                             </span>
-                                            {photoCount > 0 && (
+                                            {photoCountLabel && (
                                                 <span className="text-[9px] font-mono text-black bg-catarse-gold px-2 py-0.5 rounded-full font-bold">
-                                                    {photoCount} fotos
+                                                    {photoCountLabel}
                                                 </span>
                                             )}
                                         </div>
                                         <span className="font-serif italic text-2xl text-catarse-cream relative z-10">Álbum de Fotos</span>
                                     </div>
                                     <p className="text-white/40 text-xs mt-3 relative z-10 font-light">
-                                        Navegue pelas suas fotos em alta resolução, escolha suas favoritas e faça o download.
+                                        Explore suas fotos originais e editadas em alta resolução, escolha suas favoritas e faça o download.
                                     </p>
                                 </button>
                             )}

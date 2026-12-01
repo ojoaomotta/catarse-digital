@@ -3,6 +3,12 @@
 import { useState, useEffect } from "react";
 import { createClient } from "@supabase/supabase-js";
 import Image from "next/image";
+import {
+    getPhotoAlbumStats,
+    normalizePhotoAlbum,
+    PhotoCategory,
+    PhotoItem,
+} from "@/app/lib/photo-album";
 
 // Funções auxiliares para parse seguro de JSON vindo do banco de dados (evitando falhas em registros legados)
 const parseJsonIfNeeded = (val: any): any => {
@@ -107,14 +113,16 @@ export default function AdminPanel() {
     // Entregáveis (Vídeo vs Fotos)
     const [hasVideo, setHasVideo] = useState(true);
     const [hasPhotos, setHasPhotos] = useState(false);
-    const [photoAlbum, setPhotoAlbum] = useState<{ id: string; url: string; title: string }[]>([]);
+    const [photoAlbum, setPhotoAlbum] = useState<PhotoItem[]>([]);
+    const [clientFavoritePhotos, setClientFavoritePhotos] = useState<string[]>([]);
+    const [onlyFavoritesFilter, setOnlyFavoritesFilter] = useState(false);
     const [photosDownloadUrl, setPhotosDownloadUrl] = useState("");
 
-    // Estado do Upload em Lote de Fotos
-    const [batchUploading, setBatchUploading] = useState(false);
+    // Estado do Upload em Lote de Fotos (por categoria: original | edited)
+    const [batchUploadingCategory, setBatchUploadingCategory] = useState<PhotoCategory | null>(null);
     const [batchProgress, setBatchProgress] = useState({ current: 0, total: 0, percent: 0 });
     const [bulkUrlsText, setBulkUrlsText] = useState("");
-    const [showBulkPasteModal, setShowBulkPasteModal] = useState(false);
+    const [bulkPasteCategory, setBulkPasteCategory] = useState<PhotoCategory | null>(null);
 
     // 1. Carregar a senha atual do banco ao montar
     useEffect(() => {
@@ -221,14 +229,13 @@ export default function AdminPanel() {
 
         setHasVideo(client.has_video !== false);
         setHasPhotos(client.has_photos === true);
-        const rawAlbum = getSafeArray(client.photo_album);
-        setPhotoAlbum(rawAlbum.map((item: any, idx: number) => {
-            if (typeof item === "string") {
-                return { id: `photo-${idx}`, url: item, title: `Foto ${idx + 1}` };
-            }
-            return { id: item.id || `photo-${idx}`, url: item.url || "", title: item.title || `Foto ${idx + 1}` };
-        }));
+        setPhotoAlbum(normalizePhotoAlbum(client.photo_album));
+        setClientFavoritePhotos(getSafeArray(client.favorite_photos).map(String));
+        setOnlyFavoritesFilter(false);
         setPhotosDownloadUrl(client.photos_download_url || "");
+        setBatchUploadingCategory(null);
+        setBulkPasteCategory(null);
+        setBulkUrlsText("");
 
         setEditingExtraIndex(null);
         setNewExtra({ title: "", thumb: "", video_url: "", duration: "" });
@@ -249,10 +256,12 @@ export default function AdminPanel() {
         setHasVideo(true);
         setHasPhotos(false);
         setPhotoAlbum([]);
+        setClientFavoritePhotos([]);
+        setOnlyFavoritesFilter(false);
         setPhotosDownloadUrl("");
-        setBatchUploading(false);
+        setBatchUploadingCategory(null);
         setBulkUrlsText("");
-        setShowBulkPasteModal(false);
+        setBulkPasteCategory(null);
 
         setEditingExtraIndex(null);
         setNewExtra({ title: "", thumb: "", video_url: "", duration: "" });
@@ -305,55 +314,75 @@ export default function AdminPanel() {
         resetForm();
     };
 
-    // Handlers do Álbum de Fotos em Lote
-    const handleBatchPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    // Handlers do Álbum de Fotos em Lote (Originais e Editadas separadamente)
+    const handleBatchPhotoUpload = async (
+        e: React.ChangeEvent<HTMLInputElement>,
+        category: PhotoCategory
+    ) => {
         if (!e.target.files || e.target.files.length === 0) return;
 
         const filesArray = Array.from(e.target.files);
-        setBatchUploading(true);
+        const folder = category === "edited" ? "editadas" : "originais";
+        const categoryLabel = category === "edited" ? "editada(s)" : "original(is)";
+
+        setBatchUploadingCategory(category);
         setBatchProgress({ current: 0, total: filesArray.length, percent: 0 });
 
-        const newUploadedPhotos: { id: string; url: string; title: string }[] = [];
+        const newUploadedPhotos: PhotoItem[] = [];
+        let failedCount = 0;
 
-        for (let i = 0; i < filesArray.length; i++) {
-            const file = filesArray[i];
-            const fileExt = file.name.split('.').pop();
-            const fileName = `album/${Math.random().toString(36).substring(2, 12)}_${Date.now()}.${fileExt}`;
+        try {
+            for (let i = 0; i < filesArray.length; i++) {
+                const file = filesArray[i];
+                const fileExt = file.name.split('.').pop() || "jpg";
+                const fileName = `album/${folder}/${Math.random().toString(36).substring(2, 12)}_${Date.now()}.${fileExt}`;
 
-            try {
-                const { error: uploadError } = await supabase.storage
-                    .from("images")
-                    .upload(fileName, file);
+                try {
+                    const { error: uploadError } = await supabase.storage
+                        .from("images")
+                        .upload(fileName, file);
 
-                if (uploadError) {
-                    console.error("Erro ao subir foto:", file.name, uploadError);
-                } else {
-                    const { data } = supabase.storage.from("images").getPublicUrl(fileName);
-                    newUploadedPhotos.push({
-                        id: `photo-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 6)}`,
-                        url: data.publicUrl,
-                        title: file.name.replace(/\.[^/.]+$/, "")
-                    });
+                    if (uploadError) {
+                        failedCount++;
+                        console.error("Erro ao subir foto:", file.name, uploadError);
+                    } else {
+                        const { data } = supabase.storage.from("images").getPublicUrl(fileName);
+                        newUploadedPhotos.push({
+                            id: `photo-${category}-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 6)}`,
+                            url: data.publicUrl,
+                            title: file.name.replace(/\.[^/.]+$/, ""),
+                            category
+                        });
+                    }
+                } catch (err) {
+                    failedCount++;
+                    console.error("Exceção no upload:", err);
                 }
-            } catch (err) {
-                console.error("Exceção no upload:", err);
+
+                const currentCount = i + 1;
+                setBatchProgress({
+                    current: currentCount,
+                    total: filesArray.length,
+                    percent: Math.round((currentCount / filesArray.length) * 100)
+                });
             }
 
-            const currentCount = i + 1;
-            setBatchProgress({
-                current: currentCount,
-                total: filesArray.length,
-                percent: Math.round((currentCount / filesArray.length) * 100)
-            });
-        }
+            if (newUploadedPhotos.length > 0) {
+                setPhotoAlbum(prev => [...prev, ...newUploadedPhotos]);
+            }
 
-        setPhotoAlbum(prev => [...prev, ...newUploadedPhotos]);
-        setBatchUploading(false);
-        alert(`${newUploadedPhotos.length} foto(s) enviada(s) e adicionada(s) ao álbum com sucesso!`);
-        e.target.value = "";
+            if (failedCount > 0) {
+                alert(`${newUploadedPhotos.length} foto(s) ${categoryLabel} enviada(s) com sucesso. ${failedCount} arquivo(s) falhou(aram).`);
+            } else {
+                alert(`${newUploadedPhotos.length} foto(s) ${categoryLabel} enviada(s) e adicionada(s) ao álbum com sucesso!`);
+            }
+        } finally {
+            setBatchUploadingCategory(null);
+            e.target.value = "";
+        }
     };
 
-    const handleBulkUrlAdd = () => {
+    const handleBulkUrlAdd = (category: PhotoCategory) => {
         if (!bulkUrlsText.trim()) return;
         const urls = bulkUrlsText
             .split(/[\n,]+/)
@@ -365,24 +394,43 @@ export default function AdminPanel() {
             return;
         }
 
-        const newPhotos = urls.map((url, idx) => ({
-            id: `photo-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
+        const categoryLabel = category === "edited" ? "editada(s)" : "original(is)";
+        const newPhotos: PhotoItem[] = urls.map((url, idx) => ({
+            id: `photo-${category}-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
             url,
-            title: url.split("/").pop()?.split("?")[0] || `Foto ${idx + 1}`
+            title: url.split("/").pop()?.split("?")[0] || `Foto ${idx + 1}`,
+            category
         }));
 
         setPhotoAlbum(prev => [...prev, ...newPhotos]);
         setBulkUrlsText("");
-        setShowBulkPasteModal(false);
-        alert(`${newPhotos.length} foto(s) adicionada(s) ao álbum!`);
+        setBulkPasteCategory(null);
+        alert(`${newPhotos.length} foto(s) ${categoryLabel} adicionada(s) ao álbum!`);
+    };
+
+    const handleTogglePhotoCategory = (id: string) => {
+        setPhotoAlbum(prev =>
+            prev.map(p =>
+                p.id === id
+                    ? { ...p, category: p.category === "edited" ? "original" : "edited" }
+                    : p
+            )
+        );
     };
 
     const handleRemovePhoto = (id: string) => {
         setPhotoAlbum(prev => prev.filter(p => p.id !== id));
     };
 
+    const handleClearCategory = (category: PhotoCategory) => {
+        const label = category === "edited" ? "EDITADAS" : "ORIGINAIS";
+        if (confirm(`Tem certeza que deseja apagar TODAS as fotos ${label} deste álbum?`)) {
+            setPhotoAlbum(prev => prev.filter(p => p.category !== category));
+        }
+    };
+
     const handleClearAlbum = () => {
-        if (confirm("Tem certeza que deseja apagar TODAS as fotos deste álbum?")) {
+        if (confirm("Tem certeza que deseja apagar TODAS as fotos (originais e editadas) deste álbum?")) {
             setPhotoAlbum([]);
         }
     };
@@ -485,6 +533,258 @@ export default function AdminPanel() {
         } else {
             alert("Erro ao deletar cena: " + error.message);
         }
+    };
+
+    const renderPhotoCategoryBlock = (category: PhotoCategory) => {
+        const isEdited = category === "edited";
+        const categoryPhotos = photoAlbum.filter(p => p.category === category);
+        const visiblePhotos = onlyFavoritesFilter
+            ? categoryPhotos.filter(p => clientFavoritePhotos.includes(p.id))
+            : categoryPhotos;
+        const inputId = isEdited ? "batch-photo-upload-edited" : "batch-photo-upload-original";
+        const isUploadingThis = batchUploadingCategory === category;
+        const isAnyBatchUploading = batchUploadingCategory !== null;
+        const isBulkPasteOpen = bulkPasteCategory === category;
+
+        return (
+            <div
+                key={category}
+                className={`p-5 rounded-xl border space-y-4 ${
+                    isEdited
+                        ? "border-[#C9A96E]/35 bg-[#C9A96E]/[0.03]"
+                        : "border-white/15 bg-black/40"
+                }`}
+            >
+                {/* Cabeçalho da Categoria */}
+                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 border-b border-white/5 pb-3">
+                    <div>
+                        <h4
+                            className={`text-xs uppercase tracking-widest font-bold flex items-center gap-2 ${
+                                isEdited ? "text-[#C9A96E]" : "text-white"
+                            }`}
+                        >
+                            <span>{isEdited ? "✨ Imagens Editadas" : "📂 Imagens Originais"}</span>
+                            <span
+                                className={`text-[9px] font-mono px-2 py-0.5 rounded-full ${
+                                    isEdited
+                                        ? "bg-[#C9A96E]/20 text-[#C9A96E]"
+                                        : "bg-white/10 text-white/80"
+                                }`}
+                            >
+                                {categoryPhotos.length}
+                            </span>
+                        </h4>
+                        <p className="text-[10px] text-white/40 mt-0.5">
+                            {isEdited
+                                ? "Versões tratadas e colorizadas para a aba Editadas do cliente"
+                                : "Fotos originais do evento para a aba Originais do cliente"}
+                        </p>
+                    </div>
+
+                    {categoryPhotos.length > 0 && (
+                        <button
+                            type="button"
+                            onClick={() => handleClearCategory(category)}
+                            className="text-[9px] uppercase tracking-wider px-2.5 py-1.5 rounded bg-red-500/10 text-red-400 hover:bg-red-500 hover:text-white border border-red-500/20 transition-all cursor-pointer"
+                        >
+                            {isEdited ? "Limpar Editadas" : "Limpar Originais"}
+                        </button>
+                    )}
+                </div>
+
+                {/* Área de Upload em Lote */}
+                <div
+                    className={`border border-dashed p-4 rounded-xl space-y-3 text-center ${
+                        isEdited
+                            ? "border-[#C9A96E]/35 bg-black/50"
+                            : "border-white/15 bg-black/50"
+                    }`}
+                >
+                    <div className="flex flex-wrap items-center justify-center gap-3">
+                        <div className="relative">
+                            <input
+                                type="file"
+                                id={inputId}
+                                multiple
+                                accept="image/*"
+                                onChange={(e) => handleBatchPhotoUpload(e, category)}
+                                className="hidden"
+                                disabled={isAnyBatchUploading}
+                            />
+                            <label
+                                htmlFor={inputId}
+                                className={`font-bold text-[10px] uppercase tracking-widest py-2.5 px-5 rounded-lg transition-all inline-flex items-center gap-2 ${
+                                    isEdited
+                                        ? "bg-[#C9A96E] hover:bg-white text-black shadow-lg shadow-[#C9A96E]/10"
+                                        : "bg-white/15 hover:bg-white text-white hover:text-black border border-white/15"
+                                } ${isAnyBatchUploading ? "opacity-50 cursor-wait pointer-events-none" : "cursor-pointer"}`}
+                            >
+                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-4 h-4">
+                                    <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" />
+                                </svg>
+                                {isUploadingThis
+                                    ? "Enviando Lote..."
+                                    : isEdited
+                                      ? "+ Subir Editadas do PC"
+                                      : "+ Subir Originais do PC"}
+                            </label>
+                        </div>
+
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setBulkUrlsText("");
+                                setBulkPasteCategory(isBulkPasteOpen ? null : category);
+                            }}
+                            className="bg-white/10 hover:bg-white/20 text-white font-bold text-[10px] uppercase tracking-widest py-2.5 px-4 rounded-lg border border-white/10 transition-all inline-flex items-center gap-2 cursor-pointer"
+                        >
+                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4">
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M13.19 8.688a4.5 4.5 0 0 1 1.242 7.244l-4.5 4.5a4.5 4.5 0 0 1-6.364-6.364l1.757-1.757m13.35-.622 1.757-1.757a4.5 4.5 0 0 0-6.364-6.364l-4.5 4.5a4.5 4.5 0 0 0 1.242 7.244" />
+                            </svg>
+                            {isEdited ? "Colar URLs (Editadas)" : "Colar URLs (Originais)"}
+                        </button>
+                    </div>
+
+                    {isUploadingThis && (
+                        <div className="bg-[#080808] border border-[#C9A96E]/40 p-4 rounded-xl space-y-2 text-left animate-pulse max-w-md mx-auto mt-3">
+                            <div className="flex justify-between text-[10px] uppercase tracking-widest text-[#C9A96E] font-bold">
+                                <span>
+                                    Processando upload ({isEdited ? "Editadas" : "Originais"})...
+                                </span>
+                                <span>
+                                    {batchProgress.current} / {batchProgress.total} ({batchProgress.percent}%)
+                                </span>
+                            </div>
+                            <div className="w-full h-2 bg-white/10 rounded-full overflow-hidden">
+                                <div
+                                    className="h-full bg-[#C9A96E] transition-all duration-300"
+                                    style={{ width: `${batchProgress.percent}%` }}
+                                />
+                            </div>
+                        </div>
+                    )}
+                </div>
+
+                {/* Painel Colar URLs em Lote para esta categoria */}
+                {isBulkPasteOpen && (
+                    <div className="bg-black/90 border border-[#C9A96E]/40 p-5 rounded-xl space-y-4 text-left animate-fade-in">
+                        <div className="flex justify-between items-center border-b border-white/10 pb-2">
+                            <h4 className="text-white text-xs uppercase tracking-wider font-bold">
+                                Colar Múltiplas URLs ({isEdited ? "Imagens Editadas" : "Imagens Originais"})
+                            </h4>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setBulkPasteCategory(null);
+                                    setBulkUrlsText("");
+                                }}
+                                className="text-white/40 hover:text-white text-xs cursor-pointer"
+                            >
+                                ✕ Fechar
+                            </button>
+                        </div>
+                        <p className="text-[10px] text-white/50">
+                            Cole os links diretos das imagens enviadas via Cyberduck / Cloudflare R2 / CDN. Formato: um link por linha ou separados por vírgula.
+                        </p>
+                        <textarea
+                            rows={5}
+                            className="w-full bg-[#050505] border border-white/10 p-3 rounded-lg text-white text-xs font-mono focus:border-[#C9A96E] focus:outline-none"
+                            placeholder={"https://pub-xxxx.r2.dev/foto-001.jpg\nhttps://pub-xxxx.r2.dev/foto-002.jpg"}
+                            value={bulkUrlsText}
+                            onChange={e => setBulkUrlsText(e.target.value)}
+                        />
+                        <div className="flex justify-end gap-2">
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setBulkPasteCategory(null);
+                                    setBulkUrlsText("");
+                                }}
+                                className="px-4 py-2 bg-white/5 text-white/60 text-[10px] uppercase tracking-wider rounded cursor-pointer"
+                            >
+                                Cancelar
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => handleBulkUrlAdd(category)}
+                                className="px-4 py-2 bg-[#C9A96E] text-black text-[10px] font-bold uppercase tracking-wider rounded hover:bg-white transition-colors cursor-pointer"
+                            >
+                                {isEdited ? "Adicionar às Editadas" : "Adicionar às Originais"}
+                            </button>
+                        </div>
+                    </div>
+                )}
+
+                {/* Pré-visualização em Grade desta Categoria */}
+                {categoryPhotos.length === 0 ? (
+                    <div className="text-center py-8 border border-dashed border-white/5 rounded-xl bg-black/20">
+                        <p className="text-white/25 italic text-xs">
+                            {isEdited
+                                ? "Nenhuma foto editada adicionada ainda."
+                                : "Nenhuma foto original adicionada ainda."}
+                        </p>
+                    </div>
+                ) : visiblePhotos.length === 0 ? (
+                    <div className="text-center py-8 border border-dashed border-white/5 rounded-xl bg-black/20">
+                        <p className="text-white/25 italic text-xs">
+                            {isEdited
+                                ? "Nenhuma foto editada marcada como favorita pelo cliente."
+                                : "Nenhuma foto original marcada como favorita pelo cliente."}
+                        </p>
+                    </div>
+                ) : (
+                    <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-3 max-h-[300px] overflow-y-auto p-1 bg-black/40 border border-white/5 rounded-xl">
+                        {visiblePhotos.map((photo, idx) => {
+                            const isFav = clientFavoritePhotos.includes(photo.id);
+                            return (
+                                <div
+                                    key={photo.id}
+                                    className="relative aspect-square group rounded-lg overflow-hidden border border-white/10 bg-zinc-900"
+                                >
+                                    <img
+                                        src={photo.url}
+                                        alt={photo.title || `Foto ${idx + 1}`}
+                                        className="w-full h-full object-cover"
+                                        loading="lazy"
+                                    />
+                                    {isFav && (
+                                        <span
+                                            className="absolute top-1 left-1 bg-red-500/90 text-white px-1.5 py-0.5 rounded-full text-[9px] shadow-md pointer-events-none"
+                                            title="Favorita do cliente"
+                                        >
+                                            ❤️
+                                        </span>
+                                    )}
+                                    <div className="absolute inset-0 bg-black/75 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity flex flex-col items-center justify-center gap-1.5 p-1">
+                                        <button
+                                            type="button"
+                                            onClick={() => handleTogglePhotoCategory(photo.id)}
+                                            className="px-2 py-1 bg-white/15 hover:bg-[#C9A96E] hover:text-black text-white rounded text-[8px] font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                                            title={isEdited ? "Mover para Originais" : "Mover para Editadas"}
+                                        >
+                                            {isEdited ? "→ Orig." : "→ Edit."}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => handleRemovePhoto(photo.id)}
+                                            className="p-1.5 bg-red-500 text-white rounded-full hover:scale-110 transition-transform cursor-pointer"
+                                            title="Remover Foto"
+                                        >
+                                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-3.5 h-3.5">
+                                                <path strokeLinecap="round" strokeLinejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0" />
+                                            </svg>
+                                        </button>
+                                    </div>
+                                    <span className="absolute bottom-1 left-1 right-1 text-[7px] text-white bg-black/80 px-1 py-0.5 rounded truncate pointer-events-none">
+                                        {photo.title || `#${idx + 1}`}
+                                    </span>
+                                </div>
+                            );
+                        })}
+                    </div>
+                )}
+            </div>
+        );
     };
 
     // --- TELA DE LOGIN GLASSMORPHIC ---
@@ -635,16 +935,32 @@ export default function AdminPanel() {
                                             </span>
                                         </div>
                                         <p className="text-xs text-white/50">{client.name}</p>
-                                        <div className="flex items-center gap-2 mt-2">
-                                            {client.has_video !== false && (
-                                                <span className="text-[8px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/5 text-white/70 border border-white/5">🎬 Filme</span>
-                                            )}
-                                            {client.has_photos === true && (
-                                                <span className="text-[8px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#C9A96E]/10 text-[#C9A96E] border border-[#C9A96E]/20">
-                                                    📷 Fotos ({getSafeArray(client.photo_album).length})
-                                                </span>
-                                            )}
-                                        </div>
+                                        {(() => {
+                                            const normalizedAlbum = normalizePhotoAlbum(client.photo_album);
+                                            const albumStats = getPhotoAlbumStats(normalizedAlbum);
+                                            const clientFavIds = getSafeArray(client.favorite_photos).map(String);
+                                            const validFavCount = normalizedAlbum.filter(p => clientFavIds.includes(p.id)).length;
+
+                                            return (
+                                                <div className="flex flex-wrap items-center gap-2 mt-2">
+                                                    {client.has_video !== false && (
+                                                        <span className="text-[8px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/5 text-white/70 border border-white/5">🎬 Filme</span>
+                                                    )}
+                                                    {(client.has_photos === true || albumStats.total > 0) && (
+                                                        <span className="text-[8px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#C9A96E]/10 text-[#C9A96E] border border-[#C9A96E]/20">
+                                                            {albumStats.total > 0
+                                                                ? `📷 ${albumStats.originals} orig. · ${albumStats.edited} edit.`
+                                                                : "📷 Fotos (0)"}
+                                                        </span>
+                                                    )}
+                                                    {validFavCount > 0 && (
+                                                        <span className="text-[8px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-red-500/10 text-red-400 border border-red-500/20">
+                                                            ❤️ {validFavCount}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            );
+                                        })()}
                                         <div className="flex gap-4 mt-3 pt-2 border-t border-white/[0.02] text-[10px]">
                                             <p className="text-[#C9A96E]/80 font-mono">User: {client.username}</p>
                                             <p className="text-white/30 font-mono">Pass: {client.password}</p>
@@ -840,172 +1156,72 @@ export default function AdminPanel() {
                                         )}
 
                                         {/* SESSÃO 3.B: ÁLBUM DE FOTOGRAFIA (EXIBIDA APENAS SE HAS_PHOTOS FOR VERDADEIRO) */}
-                                        {hasPhotos && (
-                                            <div className="bg-[#0e0e0e]/80 border border-[#C9A96E]/30 rounded-xl p-6 space-y-6">
-                                                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center border-b border-white/5 pb-3 gap-2">
-                                                    <div>
-                                                        <h3 className="text-[#C9A96E] text-xs uppercase tracking-widest font-bold flex items-center gap-2">
-                                                            <span>📷 Álbum de Fotografia (Galeria de Alta Resolução)</span>
-                                                        </h3>
-                                                        <p className="text-[10px] text-white/40 mt-0.5">
-                                                            {photoAlbum.length} foto(s) cadastradas no álbum do cliente
-                                                        </p>
-                                                    </div>
+                                        {hasPhotos && (() => {
+                                            const albumStats = getPhotoAlbumStats(photoAlbum);
+                                            const validFavoriteCount = photoAlbum.filter(p =>
+                                                clientFavoritePhotos.includes(p.id)
+                                            ).length;
 
-                                                    <div className="flex items-center gap-2">
-                                                        {photoAlbum.length > 0 && (
-                                                            <button
-                                                                type="button"
-                                                                onClick={handleClearAlbum}
-                                                                className="text-[9px] uppercase tracking-wider px-2.5 py-1.5 rounded bg-red-500/10 text-red-400 hover:bg-red-500 hover:text-white border border-red-500/20 transition-all"
-                                                            >
-                                                                Limpar Álbum
-                                                            </button>
-                                                        )}
-                                                    </div>
-                                                </div>
-
-                                                {/* BARRA DE UPLOAD EM LOTE */}
-                                                <div className="bg-black/50 border border-dashed border-[#C9A96E]/30 p-5 rounded-xl space-y-4 text-center">
-                                                    <div className="space-y-1">
-                                                        <p className="text-white text-xs font-serif italic">Upload de Fotos em Lote (Alta Resolução)</p>
-                                                        <p className="text-[10px] text-white/40 max-w-md mx-auto">
-                                                            Selecione dezenas de fotos diretamente do seu computador ou cole múltiplos links de CDN (Cloudflare R2 / S3).
-                                                        </p>
-                                                    </div>
-
-                                                    <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
-                                                        {/* Input de arquivo múltiplo */}
-                                                        <div className="relative">
-                                                            <input
-                                                                type="file"
-                                                                id="batch-photo-upload"
-                                                                multiple
-                                                                accept="image/*"
-                                                                onChange={handleBatchPhotoUpload}
-                                                                className="hidden"
-                                                                disabled={batchUploading}
-                                                            />
-                                                            <label
-                                                                htmlFor="batch-photo-upload"
-                                                                className={`bg-[#C9A96E] hover:bg-white text-black font-bold text-[10px] uppercase tracking-widest py-2.5 px-5 rounded-lg cursor-pointer transition-all inline-flex items-center gap-2 shadow-lg shadow-[#C9A96E]/10 ${batchUploading ? 'opacity-50 cursor-wait' : ''}`}
-                                                            >
-                                                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-4 h-4">
-                                                                    <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" />
-                                                                </svg>
-                                                                {batchUploading ? "Enviando Lote..." : "+ Selecionar Fotos do PC"}
-                                                            </label>
+                                            return (
+                                                <div className="bg-[#0e0e0e]/80 border border-[#C9A96E]/30 rounded-xl p-6 space-y-6">
+                                                    <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center border-b border-white/5 pb-3 gap-3">
+                                                        <div>
+                                                            <h3 className="text-[#C9A96E] text-xs uppercase tracking-widest font-bold flex items-center gap-2">
+                                                                <span>📷 Álbum de Fotografia (Originais &amp; Editadas)</span>
+                                                            </h3>
+                                                            <p className="text-[10px] text-white/40 mt-0.5">
+                                                                {albumStats.originals} originais · {albumStats.edited} editadas no álbum
+                                                            </p>
                                                         </div>
 
-                                                        {/* Botão Colar URLs em Lote */}
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => setShowBulkPasteModal(true)}
-                                                            className="bg-white/10 hover:bg-white/20 text-white font-bold text-[10px] uppercase tracking-widest py-2.5 px-4 rounded-lg border border-white/10 transition-all inline-flex items-center gap-2"
-                                                        >
-                                                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4">
-                                                                <path strokeLinecap="round" strokeLinejoin="round" d="M13.19 8.688a4.5 4.5 0 0 1 1.242 7.244l-4.5 4.5a4.5 4.5 0 0 1-6.364-6.364l1.757-1.757m13.35-.622 1.757-1.757a4.5 4.5 0 0 0-6.364-6.364l-4.5 4.5a4.5 4.5 0 0 0 1.242 7.244" />
-                                                            </svg>
-                                                            Colar URLs em Lote
-                                                        </button>
+                                                        <div className="flex flex-wrap items-center gap-2">
+                                                            {validFavoriteCount > 0 && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setOnlyFavoritesFilter(v => !v)}
+                                                                    className={`text-[9px] uppercase tracking-wider px-2.5 py-1.5 rounded border transition-all cursor-pointer ${
+                                                                        onlyFavoritesFilter
+                                                                            ? "bg-red-500 text-white border-red-500 font-bold"
+                                                                            : "bg-red-500/10 text-red-400 border-red-500/20 hover:bg-red-500/20"
+                                                                    }`}
+                                                                >
+                                                                    {onlyFavoritesFilter
+                                                                        ? `Mostrando Favoritas (❤️ ${validFavoriteCount})`
+                                                                        : `Mostrar apenas favoritas (❤️ ${validFavoriteCount})`}
+                                                                </button>
+                                                            )}
+
+                                                            {photoAlbum.length > 0 && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={handleClearAlbum}
+                                                                    className="text-[9px] uppercase tracking-wider px-2.5 py-1.5 rounded bg-red-500/10 text-red-400 hover:bg-red-500 hover:text-white border border-red-500/20 transition-all cursor-pointer"
+                                                                >
+                                                                    Limpar Tudo
+                                                                </button>
+                                                            )}
+                                                        </div>
                                                     </div>
 
-                                                    {/* Barra de Progresso durante upload */}
-                                                    {batchUploading && (
-                                                        <div className="bg-[#080808] border border-[#C9A96E]/40 p-4 rounded-xl space-y-2 text-left animate-pulse max-w-md mx-auto mt-4">
-                                                            <div className="flex justify-between text-[10px] uppercase tracking-widest text-[#C9A96E] font-bold">
-                                                                <span>Processando upload do lote...</span>
-                                                                <span>{batchProgress.current} / {batchProgress.total} ({batchProgress.percent}%)</span>
-                                                            </div>
-                                                            <div className="w-full h-2 bg-white/10 rounded-full overflow-hidden">
-                                                                <div className="h-full bg-[#C9A96E] transition-all duration-300" style={{ width: `${batchProgress.percent}%` }} />
-                                                            </div>
-                                                        </div>
-                                                    )}
-                                                </div>
+                                                    {/* UPLOAD E PRÉ-VISUALIZAÇÃO SEPARADOS: ORIGINAIS & EDITADAS */}
+                                                    <div className="space-y-5">
+                                                        {renderPhotoCategoryBlock("original")}
+                                                        {renderPhotoCategoryBlock("edited")}
+                                                    </div>
 
-                                                {/* MODAL / TEXTAREA COLAR URLS EM LOTE */}
-                                                {showBulkPasteModal && (
-                                                    <div className="bg-black/90 border border-[#C9A96E]/40 p-5 rounded-xl space-y-4 text-left animate-fade-in">
-                                                        <div className="flex justify-between items-center border-b border-white/10 pb-2">
-                                                            <h4 className="text-white text-xs uppercase tracking-wider font-bold">Colar Múltiplas URLs de Fotos (Uma por linha)</h4>
-                                                            <button type="button" onClick={() => setShowBulkPasteModal(false)} className="text-white/40 hover:text-white text-xs">✕ Fechar</button>
-                                                        </div>
-                                                        <p className="text-[10px] text-white/50">
-                                                            Cole os links diretos das imagens enviadas via Cyberduck / Cloudflare R2 / CDN. Formato: um link por linha ou separados por vírgula.
-                                                        </p>
-                                                        <textarea
-                                                            rows={6}
-                                                            className="w-full bg-[#050505] border border-white/10 p-3 rounded-lg text-white text-xs font-mono focus:border-[#C9A96E] focus:outline-none"
-                                                            placeholder="https://pub-xxxx.r2.dev/foto-001.jpg&#10;https://pub-xxxx.r2.dev/foto-002.jpg&#10;https://pub-xxxx.r2.dev/foto-003.jpg"
-                                                            value={bulkUrlsText}
-                                                            onChange={e => setBulkUrlsText(e.target.value)}
+                                                    {/* LINK DE DOWNLOAD DO ÁLBUM COMPLETO (ZIP) */}
+                                                    <div className="space-y-1.5 pt-2 border-t border-white/5">
+                                                        <label className="text-[10px] uppercase tracking-wider text-white/40 block ml-1">Link de Download do Álbum Completo (Arquivo ZIP em alta resolução)</label>
+                                                        <input
+                                                            className="w-full bg-[#050505] border border-white/10 p-3 rounded-lg text-white text-sm focus:border-[#C9A96E] focus:outline-none transition-all duration-200"
+                                                            value={photosDownloadUrl}
+                                                            onChange={e => setPhotosDownloadUrl(e.target.value)}
+                                                            placeholder="https://pub-xxxx.r2.dev/album-completo-noivos.zip"
                                                         />
-                                                        <div className="flex justify-end gap-2">
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => setShowBulkPasteModal(false)}
-                                                                className="px-4 py-2 bg-white/5 text-white/60 text-[10px] uppercase tracking-wider rounded"
-                                                            >
-                                                                Cancelar
-                                                            </button>
-                                                            <button
-                                                                type="button"
-                                                                onClick={handleBulkUrlAdd}
-                                                                className="px-4 py-2 bg-[#C9A96E] text-black text-[10px] font-bold uppercase tracking-wider rounded hover:bg-white transition-colors"
-                                                            >
-                                                                Adicionar ao Álbum
-                                                            </button>
-                                                        </div>
                                                     </div>
-                                                )}
-
-                                                {/* LINK DE DOWNLOAD DO ÁLBUM COMPLETO (ZIP) */}
-                                                <div className="space-y-1.5">
-                                                    <label className="text-[10px] uppercase tracking-wider text-white/40 block ml-1">Link de Download do Álbum Completo (Arquivo ZIP em alta resolução)</label>
-                                                    <input
-                                                        className="w-full bg-[#050505] border border-white/10 p-3 rounded-lg text-white text-sm focus:border-[#C9A96E] focus:outline-none transition-all duration-200"
-                                                        value={photosDownloadUrl}
-                                                        onChange={e => setPhotosDownloadUrl(e.target.value)}
-                                                        placeholder="https://pub-xxxx.r2.dev/album-completo-noivos.zip"
-                                                    />
                                                 </div>
-
-                                                {/* PRÉ-VISUALIZAÇÃO EM GRADE DO ÁLBUM */}
-                                                <div className="space-y-3 pt-2">
-                                                    <label className="text-[10px] uppercase tracking-wider text-white/40 block ml-1">Fotos do Álbum ({photoAlbum.length})</label>
-                                                    
-                                                    {photoAlbum.length === 0 ? (
-                                                        <div className="text-center py-10 border border-dashed border-white/5 rounded-xl bg-black/20">
-                                                            <p className="text-white/20 italic text-xs">Nenhuma foto adicionada ao álbum ainda.</p>
-                                                        </div>
-                                                    ) : (
-                                                        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-3 max-h-[350px] overflow-y-auto p-1 bg-black/40 border border-white/5 rounded-xl">
-                                                            {photoAlbum.map((photo, idx) => (
-                                                                <div key={photo.id || idx} className="relative aspect-square group rounded-lg overflow-hidden border border-white/10 bg-zinc-900">
-                                                                    <img src={photo.url} alt={photo.title || `Foto ${idx + 1}`} className="w-full h-full object-cover" />
-                                                                    <div className="absolute inset-0 bg-black/70 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center p-1">
-                                                                        <button
-                                                                            type="button"
-                                                                            onClick={() => handleRemovePhoto(photo.id)}
-                                                                            className="p-1.5 bg-red-500 text-white rounded-full hover:scale-110 transition-transform"
-                                                                            title="Remover Foto"
-                                                                        >
-                                                                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-3.5 h-3.5">
-                                                                                <path strokeLinecap="round" strokeLinejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0" />
-                                                                            </svg>
-                                                                        </button>
-                                                                    </div>
-                                                                    <span className="absolute bottom-1 left-1 right-1 text-[7px] text-white bg-black/80 px-1 py-0.5 rounded truncate pointer-events-none">
-                                                                        {photo.title || `#${idx + 1}`}
-                                                                    </span>
-                                                                </div>
-                                                            ))}
-                                                        </div>
-                                                    )}
-                                                </div>
-                                            </div>
-                                        )}
+                                            );
+                                        })()}
 
                                         {/* CONTRATO PDF UPLOADER */}
                                         <div className="bg-[#0e0e0e]/80 border border-white/5 rounded-xl p-6 space-y-4">
@@ -1114,10 +1330,12 @@ export default function AdminPanel() {
                                         <div className="flex gap-4 pt-4 border-t border-white/5">
                                             <button
                                                 type="submit"
-                                                disabled={uploading}
+                                                disabled={uploading || batchUploadingCategory !== null}
                                                 className="flex-1 bg-[#C9A96E] text-black py-3.5 font-bold uppercase text-xs tracking-widest rounded-lg hover:bg-white transition-all disabled:opacity-50 shadow-lg shadow-[#C9A96E]/10 cursor-pointer"
                                             >
-                                                {uploading ? "Aguardando Arquivo..." : (isCreating ? "Criar Projeto" : "Salvar Projeto")}
+                                                {uploading || batchUploadingCategory !== null
+                                                    ? "Aguardando Arquivo..."
+                                                    : (isCreating ? "Criar Projeto" : "Salvar Projeto")}
                                             </button>
                                             
                                             {editingClient && (
@@ -1465,6 +1683,7 @@ values ('admin_password', 'catarse2026')
 on conflict (key) do nothing;
 
 -- 2. Adicionar colunas de Fotos e Entregáveis na tabela de clientes
+-- (Cada item de photo_album usa o formato { id, url, title, category: 'original' | 'edited' })
 alter table clients 
 add column if not exists has_video boolean default true,
 add column if not exists has_photos boolean default false,
