@@ -29,6 +29,13 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="pt-BR" className={`${inter.variable} ${newsreader.variable}`}>
+      <head>
+        <link
+          rel="preconnect"
+          href="https://ltvqklvtoufhracpwmor.supabase.co"
+          crossOrigin="anonymous"
+        />
+      </head>
       {/* "suppressHydrationWarning" evita o erro causado por extensões do navegador */}
       <body className="bg-catarse-moss text-catarse-cream antialiased min-h-screen relative overflow-x-hidden" suppressHydrationWarning>
 

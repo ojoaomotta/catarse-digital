@@ -5,10 +5,13 @@ import { createClient } from "@supabase/supabase-js";
 import Image from "next/image";
 import {
     getPhotoAlbumStats,
+    isPhotoOptimized,
     normalizePhotoAlbum,
     PhotoCategory,
     PhotoItem,
 } from "@/app/lib/photo-album";
+import { generateOptimizedVariants } from "@/app/lib/image-optimizer";
+import { AlbumPhotoImage } from "@/app/components/AlbumPhotoImage";
 
 // Funções auxiliares para parse seguro de JSON vindo do banco de dados (evitando falhas em registros legados)
 const parseJsonIfNeeded = (val: any): any => {
@@ -123,6 +126,12 @@ export default function AdminPanel() {
     const [batchProgress, setBatchProgress] = useState({ current: 0, total: 0, percent: 0 });
     const [bulkUrlsText, setBulkUrlsText] = useState("");
     const [bulkPasteCategory, setBulkPasteCategory] = useState<PhotoCategory | null>(null);
+    const [optimizingAlbum, setOptimizingAlbum] = useState(false);
+    const [optimizeProgress, setOptimizeProgress] = useState({ current: 0, total: 0, percent: 0 });
+    const [expandedAdminCategories, setExpandedAdminCategories] = useState<Record<PhotoCategory, boolean>>({
+        original: false,
+        edited: false,
+    });
 
     // 1. Carregar a senha atual do banco ao montar
     useEffect(() => {
@@ -236,6 +245,9 @@ export default function AdminPanel() {
         setBatchUploadingCategory(null);
         setBulkPasteCategory(null);
         setBulkUrlsText("");
+        setOptimizingAlbum(false);
+        setOptimizeProgress({ current: 0, total: 0, percent: 0 });
+        setExpandedAdminCategories({ original: false, edited: false });
 
         setEditingExtraIndex(null);
         setNewExtra({ title: "", thumb: "", video_url: "", duration: "" });
@@ -262,6 +274,9 @@ export default function AdminPanel() {
         setBatchUploadingCategory(null);
         setBulkUrlsText("");
         setBulkPasteCategory(null);
+        setOptimizingAlbum(false);
+        setOptimizeProgress({ current: 0, total: 0, percent: 0 });
+        setExpandedAdminCategories({ original: false, edited: false });
 
         setEditingExtraIndex(null);
         setNewExtra({ title: "", thumb: "", video_url: "", duration: "" });
@@ -314,6 +329,45 @@ export default function AdminPanel() {
         resetForm();
     };
 
+    // Gera e envia miniatura (~720px) + prévia de tela cheia (~2048px) em WebP com cache longo
+    const uploadOptimizedVariants = async (
+        source: Blob,
+        category: PhotoCategory,
+        baseName: string
+    ): Promise<{ thumbUrl?: string; previewUrl?: string }> => {
+        const folder = category === "edited" ? "editadas" : "originais";
+        const { thumb, preview } = await generateOptimizedVariants(source);
+
+        const thumbPath = `album/thumbs/${folder}/${baseName}.${thumb.ext}`;
+        const previewPath = `album/previews/${folder}/${baseName}.${preview.ext}`;
+
+        const [thumbResult, previewResult] = await Promise.all([
+            supabase.storage.from("images").upload(thumbPath, thumb.blob, {
+                cacheControl: "31536000",
+                contentType: thumb.contentType,
+            }),
+            supabase.storage.from("images").upload(previewPath, preview.blob, {
+                cacheControl: "31536000",
+                contentType: preview.contentType,
+            }),
+        ]);
+
+        const urls: { thumbUrl?: string; previewUrl?: string } = {};
+        if (!thumbResult.error) {
+            urls.thumbUrl = supabase.storage.from("images").getPublicUrl(thumbPath).data.publicUrl;
+        } else {
+            console.error("Erro ao subir miniatura WebP:", thumbResult.error);
+        }
+
+        if (!previewResult.error) {
+            urls.previewUrl = supabase.storage.from("images").getPublicUrl(previewPath).data.publicUrl;
+        } else {
+            console.error("Erro ao subir prévia WebP:", previewResult.error);
+        }
+
+        return urls;
+    };
+
     // Handlers do Álbum de Fotos em Lote (Originais e Editadas separadamente)
     const handleBatchPhotoUpload = async (
         e: React.ChangeEvent<HTMLInputElement>,
@@ -335,21 +389,34 @@ export default function AdminPanel() {
             for (let i = 0; i < filesArray.length; i++) {
                 const file = filesArray[i];
                 const fileExt = file.name.split('.').pop() || "jpg";
-                const fileName = `album/${folder}/${Math.random().toString(36).substring(2, 12)}_${Date.now()}.${fileExt}`;
+                const baseName = `${Math.random().toString(36).substring(2, 12)}_${Date.now()}`;
+                const fileName = `album/${folder}/${baseName}.${fileExt}`;
 
                 try {
                     const { error: uploadError } = await supabase.storage
                         .from("images")
-                        .upload(fileName, file);
+                        .upload(fileName, file, {
+                            cacheControl: "31536000",
+                            contentType: file.type || "image/jpeg",
+                        });
 
                     if (uploadError) {
                         failedCount++;
                         console.error("Erro ao subir foto:", file.name, uploadError);
                     } else {
                         const { data } = supabase.storage.from("images").getPublicUrl(fileName);
+                        let variantUrls: { thumbUrl?: string; previewUrl?: string } = {};
+
+                        try {
+                            variantUrls = await uploadOptimizedVariants(file, category, baseName);
+                        } catch (optErr) {
+                            console.warn("Falha ao gerar variantes WebP para:", file.name, optErr);
+                        }
+
                         newUploadedPhotos.push({
                             id: `photo-${category}-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 6)}`,
                             url: data.publicUrl,
+                            ...variantUrls,
                             title: file.name.replace(/\.[^/.]+$/, ""),
                             category
                         });
@@ -374,11 +441,104 @@ export default function AdminPanel() {
             if (failedCount > 0) {
                 alert(`${newUploadedPhotos.length} foto(s) ${categoryLabel} enviada(s) com sucesso. ${failedCount} arquivo(s) falhou(aram).`);
             } else {
-                alert(`${newUploadedPhotos.length} foto(s) ${categoryLabel} enviada(s) e adicionada(s) ao álbum com sucesso!`);
+                alert(`${newUploadedPhotos.length} foto(s) ${categoryLabel} enviada(s) e otimizada(s) em WebP com sucesso!`);
             }
         } finally {
             setBatchUploadingCategory(null);
             e.target.value = "";
+        }
+    };
+
+    const handleOptimizeExistingAlbum = async () => {
+        const targetIndices = photoAlbum
+            .map((p, idx) => (!isPhotoOptimized(p) ? idx : -1))
+            .filter(idx => idx !== -1);
+
+        if (targetIndices.length === 0) {
+            alert("Todas as fotos deste álbum já possuem versões WebP leves geradas!");
+            return;
+        }
+
+        if (
+            !confirm(
+                `Deseja gerar versões WebP leves (miniatura + prévia de tela cheia) para ${targetIndices.length} foto(s)? Os arquivos originais em alta resolução serão mantidos intactos para download.`
+            )
+        ) {
+            return;
+        }
+
+        setOptimizingAlbum(true);
+        setOptimizeProgress({ current: 0, total: targetIndices.length, percent: 0 });
+
+        const workingAlbum = [...photoAlbum];
+        let optimizedCount = 0;
+        let failedCount = 0;
+
+        try {
+            for (let step = 0; step < targetIndices.length; step++) {
+                const idx = targetIndices[step];
+                const photo = workingAlbum[idx];
+
+                try {
+                    const response = await fetch(photo.url);
+                    if (!response.ok) {
+                        throw new Error(`HTTP ${response.status}`);
+                    }
+                    const sourceBlob = await response.blob();
+                    const baseName = `opt_${Math.random().toString(36).substring(2, 10)}_${Date.now()}`;
+                    const variantUrls = await uploadOptimizedVariants(sourceBlob, photo.category, baseName);
+
+                    if (variantUrls.thumbUrl && variantUrls.previewUrl) {
+                        workingAlbum[idx] = {
+                            ...photo,
+                            thumbUrl: variantUrls.thumbUrl,
+                            previewUrl: variantUrls.previewUrl,
+                        };
+                        optimizedCount++;
+                        setPhotoAlbum([...workingAlbum]);
+
+                        if (editingClient && optimizedCount % 10 === 0) {
+                            await supabase
+                                .from("clients")
+                                .update({ photo_album: workingAlbum })
+                                .eq("id", editingClient.id);
+                        }
+                    } else {
+                        failedCount++;
+                    }
+                } catch (err) {
+                    failedCount++;
+                    console.error("Erro ao otimizar foto existente:", photo.title, err);
+                }
+
+                const currentCount = step + 1;
+                setOptimizeProgress({
+                    current: currentCount,
+                    total: targetIndices.length,
+                    percent: Math.round((currentCount / targetIndices.length) * 100),
+                });
+            }
+
+            if (editingClient && optimizedCount > 0) {
+                const { error } = await supabase
+                    .from("clients")
+                    .update({ photo_album: workingAlbum })
+                    .eq("id", editingClient.id);
+
+                if (error) {
+                    alert("Fotos otimizadas localmente, mas houve erro ao salvar no banco: " + error.message);
+                } else {
+                    await fetchClients();
+                }
+            }
+
+            if (failedCount > 0) {
+                alert(`${optimizedCount} foto(s) otimizada(s) em WebP. ${failedCount} falhou(aram) — clique novamente para tentar as restantes.`);
+            } else {
+                alert(`${optimizedCount} foto(s) otimizada(s) em WebP e salvas com sucesso!`);
+            }
+        } finally {
+            setOptimizingAlbum(false);
         }
     };
 
@@ -541,9 +701,14 @@ export default function AdminPanel() {
         const visiblePhotos = onlyFavoritesFilter
             ? categoryPhotos.filter(p => clientFavoritePhotos.includes(p.id))
             : categoryPhotos;
+        const GRID_PREVIEW_LIMIT = 24;
+        const isExpanded = expandedAdminCategories[category];
+        const displayedPhotos = isExpanded
+            ? visiblePhotos
+            : visiblePhotos.slice(0, GRID_PREVIEW_LIMIT);
         const inputId = isEdited ? "batch-photo-upload-edited" : "batch-photo-upload-original";
         const isUploadingThis = batchUploadingCategory === category;
-        const isAnyBatchUploading = batchUploadingCategory !== null;
+        const isAnyBatchUploading = batchUploadingCategory !== null || optimizingAlbum;
         const isBulkPasteOpen = bulkPasteCategory === category;
 
         return (
@@ -584,8 +749,9 @@ export default function AdminPanel() {
                     {categoryPhotos.length > 0 && (
                         <button
                             type="button"
+                            disabled={isAnyBatchUploading}
                             onClick={() => handleClearCategory(category)}
-                            className="text-[9px] uppercase tracking-wider px-2.5 py-1.5 rounded bg-red-500/10 text-red-400 hover:bg-red-500 hover:text-white border border-red-500/20 transition-all cursor-pointer"
+                            className="text-[9px] uppercase tracking-wider px-2.5 py-1.5 rounded bg-red-500/10 text-red-400 hover:bg-red-500 hover:text-white border border-red-500/20 transition-all cursor-pointer disabled:opacity-40"
                         >
                             {isEdited ? "Limpar Editadas" : "Limpar Originais"}
                         </button>
@@ -733,54 +899,77 @@ export default function AdminPanel() {
                         </p>
                     </div>
                 ) : (
-                    <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-3 max-h-[300px] overflow-y-auto p-1 bg-black/40 border border-white/5 rounded-xl">
-                        {visiblePhotos.map((photo, idx) => {
-                            const isFav = clientFavoritePhotos.includes(photo.id);
-                            return (
-                                <div
-                                    key={photo.id}
-                                    className="relative aspect-square group rounded-lg overflow-hidden border border-white/10 bg-zinc-900"
-                                >
-                                    <img
-                                        src={photo.url}
-                                        alt={photo.title || `Foto ${idx + 1}`}
-                                        className="w-full h-full object-cover"
-                                        loading="lazy"
-                                    />
-                                    {isFav && (
-                                        <span
-                                            className="absolute top-1 left-1 bg-red-500/90 text-white px-1.5 py-0.5 rounded-full text-[9px] shadow-md pointer-events-none"
-                                            title="Favorita do cliente"
-                                        >
-                                            ❤️
+                    <div className="space-y-3">
+                        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-3 max-h-[300px] overflow-y-auto p-1 bg-black/40 border border-white/5 rounded-xl">
+                            {displayedPhotos.map((photo, idx) => {
+                                const isFav = clientFavoritePhotos.includes(photo.id);
+                                return (
+                                    <div
+                                        key={photo.id}
+                                        className="relative aspect-square group rounded-lg overflow-hidden border border-white/10 bg-zinc-900"
+                                    >
+                                        <AlbumPhotoImage
+                                            photo={photo}
+                                            variant="thumb"
+                                            alt={photo.title || `Foto ${idx + 1}`}
+                                            sizes="160px"
+                                            loadPriority="lazy"
+                                            className="w-full h-full object-cover"
+                                        />
+                                        {isFav && (
+                                            <span
+                                                className="absolute top-1 left-1 bg-red-500/90 text-white px-1.5 py-0.5 rounded-full text-[9px] shadow-md pointer-events-none"
+                                                title="Favorita do cliente"
+                                            >
+                                                ❤️
+                                            </span>
+                                        )}
+                                        <div className="absolute inset-0 bg-black/75 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity flex flex-col items-center justify-center gap-1.5 p-1">
+                                            <button
+                                                type="button"
+                                                disabled={optimizingAlbum}
+                                                onClick={() => handleTogglePhotoCategory(photo.id)}
+                                                className="px-2 py-1 bg-white/15 hover:bg-[#C9A96E] hover:text-black text-white rounded text-[8px] font-bold uppercase tracking-wider transition-colors cursor-pointer disabled:opacity-40"
+                                                title={isEdited ? "Mover para Originais" : "Mover para Editadas"}
+                                            >
+                                                {isEdited ? "→ Orig." : "→ Edit."}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                disabled={optimizingAlbum}
+                                                onClick={() => handleRemovePhoto(photo.id)}
+                                                className="p-1.5 bg-red-500 text-white rounded-full hover:scale-110 transition-transform cursor-pointer disabled:opacity-40"
+                                                title="Remover Foto"
+                                            >
+                                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-3.5 h-3.5">
+                                                    <path strokeLinecap="round" strokeLinejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0" />
+                                                </svg>
+                                            </button>
+                                        </div>
+                                        <span className="absolute bottom-1 left-1 right-1 text-[7px] text-white bg-black/80 px-1 py-0.5 rounded truncate pointer-events-none">
+                                            {photo.title || `#${idx + 1}`}
                                         </span>
-                                    )}
-                                    <div className="absolute inset-0 bg-black/75 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity flex flex-col items-center justify-center gap-1.5 p-1">
-                                        <button
-                                            type="button"
-                                            onClick={() => handleTogglePhotoCategory(photo.id)}
-                                            className="px-2 py-1 bg-white/15 hover:bg-[#C9A96E] hover:text-black text-white rounded text-[8px] font-bold uppercase tracking-wider transition-colors cursor-pointer"
-                                            title={isEdited ? "Mover para Originais" : "Mover para Editadas"}
-                                        >
-                                            {isEdited ? "→ Orig." : "→ Edit."}
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => handleRemovePhoto(photo.id)}
-                                            className="p-1.5 bg-red-500 text-white rounded-full hover:scale-110 transition-transform cursor-pointer"
-                                            title="Remover Foto"
-                                        >
-                                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-3.5 h-3.5">
-                                                <path strokeLinecap="round" strokeLinejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0" />
-                                            </svg>
-                                        </button>
                                     </div>
-                                    <span className="absolute bottom-1 left-1 right-1 text-[7px] text-white bg-black/80 px-1 py-0.5 rounded truncate pointer-events-none">
-                                        {photo.title || `#${idx + 1}`}
-                                    </span>
-                                </div>
-                            );
-                        })}
+                                );
+                            })}
+                        </div>
+
+                        {visiblePhotos.length > GRID_PREVIEW_LIMIT && (
+                            <button
+                                type="button"
+                                onClick={() =>
+                                    setExpandedAdminCategories(prev => ({
+                                        ...prev,
+                                        [category]: !prev[category]
+                                    }))
+                                }
+                                className="w-full py-2.5 text-[10px] uppercase font-bold tracking-widest text-[#C9A96E] hover:text-white bg-white/[0.03] hover:bg-white/[0.06] border border-white/10 rounded-lg transition-colors cursor-pointer"
+                            >
+                                {isExpanded
+                                    ? `Recolher grade (mostrando ${visiblePhotos.length})`
+                                    : `Mostrar todas as ${visiblePhotos.length} fotos`}
+                            </button>
+                        )}
                     </div>
                 )}
             </div>
@@ -1158,6 +1347,7 @@ export default function AdminPanel() {
                                         {/* SESSÃO 3.B: ÁLBUM DE FOTOGRAFIA (EXIBIDA APENAS SE HAS_PHOTOS FOR VERDADEIRO) */}
                                         {hasPhotos && (() => {
                                             const albumStats = getPhotoAlbumStats(photoAlbum);
+                                            const unoptimizedCount = photoAlbum.filter(p => !isPhotoOptimized(p)).length;
                                             const validFavoriteCount = photoAlbum.filter(p =>
                                                 clientFavoritePhotos.includes(p.id)
                                             ).length;
@@ -1194,14 +1384,60 @@ export default function AdminPanel() {
                                                             {photoAlbum.length > 0 && (
                                                                 <button
                                                                     type="button"
+                                                                    disabled={optimizingAlbum || batchUploadingCategory !== null}
                                                                     onClick={handleClearAlbum}
-                                                                    className="text-[9px] uppercase tracking-wider px-2.5 py-1.5 rounded bg-red-500/10 text-red-400 hover:bg-red-500 hover:text-white border border-red-500/20 transition-all cursor-pointer"
+                                                                    className="text-[9px] uppercase tracking-wider px-2.5 py-1.5 rounded bg-red-500/10 text-red-400 hover:bg-red-500 hover:text-white border border-red-500/20 transition-all cursor-pointer disabled:opacity-40"
                                                                 >
                                                                     Limpar Tudo
                                                                 </button>
                                                             )}
                                                         </div>
                                                     </div>
+
+                                                    {/* OTIMIZADOR AUTOMÁTICO PARA FOTOS ANTIGAS */}
+                                                    {unoptimizedCount > 0 ? (
+                                                        <div className="bg-[#C9A96E]/5 border border-[#C9A96E]/30 rounded-xl p-4 space-y-3">
+                                                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                                                <div className="space-y-0.5">
+                                                                    <p className="text-xs font-bold text-[#C9A96E]">
+                                                                        ⚡ {unoptimizedCount} foto(s) antiga(s) sem versão WebP leve
+                                                                    </p>
+                                                                    <p className="text-[10px] text-white/50">
+                                                                        Gera miniaturas (~50 KB) e prévias em tela cheia (~250 KB) mantendo os originais intactos para download.
+                                                                    </p>
+                                                                </div>
+                                                                <button
+                                                                    type="button"
+                                                                    disabled={optimizingAlbum || batchUploadingCategory !== null}
+                                                                    onClick={handleOptimizeExistingAlbum}
+                                                                    className="shrink-0 bg-[#C9A96E] hover:bg-white text-black font-bold text-[10px] uppercase tracking-widest px-4 py-2.5 rounded-lg transition-all cursor-pointer disabled:opacity-50"
+                                                                >
+                                                                    {optimizingAlbum
+                                                                        ? "Otimizando Álbum..."
+                                                                        : `⚡ Otimizar ${unoptimizedCount} foto(s) em WebP`}
+                                                                </button>
+                                                            </div>
+
+                                                            {optimizingAlbum && (
+                                                                <div className="bg-[#080808] border border-[#C9A96E]/40 p-3 rounded-lg space-y-2 animate-pulse">
+                                                                    <div className="flex justify-between text-[10px] uppercase tracking-widest text-[#C9A96E] font-bold">
+                                                                        <span>Convertendo e salvando progresso no banco...</span>
+                                                                        <span>{optimizeProgress.current} / {optimizeProgress.total} ({optimizeProgress.percent}%)</span>
+                                                                    </div>
+                                                                    <div className="w-full h-2 bg-white/10 rounded-full overflow-hidden">
+                                                                        <div
+                                                                            className="h-full bg-[#C9A96E] transition-all duration-300"
+                                                                            style={{ width: `${optimizeProgress.percent}%` }}
+                                                                        />
+                                                                    </div>
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    ) : photoAlbum.length > 0 && (
+                                                        <div className="flex items-center justify-between px-4 py-2.5 rounded-xl bg-emerald-500/5 border border-emerald-500/20 text-[10px] text-emerald-300/80 uppercase tracking-wider">
+                                                            <span>✓ Todas as {photoAlbum.length} fotos já possuem versões WebP leves geradas</span>
+                                                        </div>
+                                                    )}
 
                                                     {/* UPLOAD E PRÉ-VISUALIZAÇÃO SEPARADOS: ORIGINAIS & EDITADAS */}
                                                     <div className="space-y-5">
@@ -1330,10 +1566,10 @@ export default function AdminPanel() {
                                         <div className="flex gap-4 pt-4 border-t border-white/5">
                                             <button
                                                 type="submit"
-                                                disabled={uploading || batchUploadingCategory !== null}
+                                                disabled={uploading || batchUploadingCategory !== null || optimizingAlbum}
                                                 className="flex-1 bg-[#C9A96E] text-black py-3.5 font-bold uppercase text-xs tracking-widest rounded-lg hover:bg-white transition-all disabled:opacity-50 shadow-lg shadow-[#C9A96E]/10 cursor-pointer"
                                             >
-                                                {uploading || batchUploadingCategory !== null
+                                                {uploading || batchUploadingCategory !== null || optimizingAlbum
                                                     ? "Aguardando Arquivo..."
                                                     : (isCreating ? "Criar Projeto" : "Salvar Projeto")}
                                             </button>

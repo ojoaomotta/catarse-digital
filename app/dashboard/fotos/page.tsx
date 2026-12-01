@@ -10,6 +10,7 @@ import {
     normalizePhotoAlbum,
     PhotoItem,
 } from "@/app/lib/photo-album";
+import { AlbumPhotoImage } from "@/app/components/AlbumPhotoImage";
 
 const supabase = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL || "https://ltvqklvtoufhracpwmor.supabase.co",
@@ -19,6 +20,7 @@ const supabase = createClient(
 type AlbumTab = "original" | "edited" | "favorites";
 
 const TAB_ORDER: AlbumTab[] = ["original", "edited", "favorites"];
+const PAGE_SIZE = 24;
 
 function normalizeFavorites(raw: unknown): string[] {
     let parsed = raw;
@@ -41,8 +43,10 @@ export default function PhotosGalleryPage() {
     const [favorites, setFavorites] = useState<string[]>([]);
     const [activeTab, setActiveTab] = useState<AlbumTab>("original");
     const [searchQuery, setSearchQuery] = useState("");
+    const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
     const hasUserSelectedTabRef = useRef(false);
+    const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
     const tabRefs = useRef<Record<AlbumTab, HTMLButtonElement | null>>({
         original: null,
         edited: null,
@@ -129,6 +133,59 @@ export default function PhotosGalleryPage() {
             !searchQuery ||
             photo.title.toLowerCase().includes(searchQuery.toLowerCase())
     );
+
+    const visiblePhotos = filteredPhotos.slice(0, visibleCount);
+    const hasMorePhotos = visibleCount < filteredPhotos.length;
+
+    useEffect(() => {
+        setVisibleCount(PAGE_SIZE);
+    }, [activeTab, searchQuery]);
+
+    useEffect(() => {
+        if (!hasMorePhotos) return;
+        const sentinel = loadMoreSentinelRef.current;
+        if (!sentinel) return;
+
+        const observer = new IntersectionObserver(
+            (entries) => {
+                if (entries.some((entry) => entry.isIntersecting)) {
+                    setVisibleCount((prev) =>
+                        Math.min(prev + PAGE_SIZE, filteredPhotos.length)
+                    );
+                }
+            },
+            { rootMargin: "600px" }
+        );
+
+        observer.observe(sentinel);
+        return () => observer.disconnect();
+    }, [hasMorePhotos, filteredPhotos.length]);
+
+    // Preload apenas da versão preview leve (nunca dos originais brutos) das fotos vizinhas no Lightbox
+    useEffect(() => {
+        if (lightboxIndex === null || filteredPhotos.length <= 1) return;
+
+        const len = filteredPhotos.length;
+        const neighborIndices = [
+            (lightboxIndex + 1) % len,
+            (lightboxIndex - 1 + len) % len,
+        ];
+
+        const preloaded: HTMLImageElement[] = [];
+        for (const idx of neighborIndices) {
+            const neighbor = filteredPhotos[idx];
+            if (neighbor?.previewUrl) {
+                const img = new window.Image();
+                img.decoding = "async";
+                img.src = neighbor.previewUrl;
+                preloaded.push(img);
+            }
+        }
+
+        return () => {
+            preloaded.length = 0;
+        };
+    }, [lightboxIndex, filteredPhotos]);
 
     // Garante que o Lightbox nunca aponte para um índice fora do intervalo (ex: ao desfavoritar uma foto)
     useEffect(() => {
@@ -568,23 +625,34 @@ export default function PhotosGalleryPage() {
                             )}
                         </div>
                     ) : (
-                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 sm:gap-4 w-full pb-16">
-                            {filteredPhotos.map((photo, index) => {
-                                const isFav = favorites.includes(photo.id);
+                        <>
+                            <div className={`grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 sm:gap-4 w-full ${hasMorePhotos ? "pb-8" : "pb-16"}`}>
+                                {visiblePhotos.map((photo, index) => {
+                                    const isFav = favorites.includes(photo.id);
+                                    const loadPriority =
+                                        index < 2 ? "high" : index < 8 ? "eager" : "lazy";
 
-                                return (
-                                    <div
-                                        key={photo.id || index}
-                                        onClick={() => setLightboxIndex(index)}
-                                        className="group relative aspect-[4/3] bg-zinc-900 rounded-xl overflow-hidden border border-white/5 hover:border-[#C9A96E]/50 transition-all duration-300 cursor-pointer shadow-lg hover:shadow-2xl hover:scale-[1.02]"
-                                    >
-                                        <img
-                                            src={photo.url}
-                                            alt={photo.title || `Foto ${index + 1}`}
-                                            className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-                                            loading="lazy"
-                                            decoding="async"
-                                        />
+                                    return (
+                                        <div
+                                            key={photo.id || index}
+                                            onClick={() => setLightboxIndex(index)}
+                                            style={
+                                                index >= 12
+                                                    ? {
+                                                          contentVisibility: "auto",
+                                                          containIntrinsicSize: "auto 240px",
+                                                      }
+                                                    : undefined
+                                            }
+                                            className="group relative aspect-[4/3] bg-zinc-900 rounded-xl overflow-hidden border border-white/5 hover:border-[#C9A96E]/50 transition-all duration-300 cursor-pointer shadow-lg hover:shadow-2xl hover:scale-[1.02]"
+                                        >
+                                            <AlbumPhotoImage
+                                                photo={photo}
+                                                variant="thumb"
+                                                alt={photo.title || `Foto ${index + 1}`}
+                                                loadPriority={loadPriority}
+                                                className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+                                            />
 
                                         {/* Overlay com Ícones */}
                                         <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300 p-3 flex flex-col justify-between">
@@ -673,9 +741,29 @@ export default function PhotosGalleryPage() {
                                             </div>
                                         )}
                                     </div>
-                                );
-                            })}
-                        </div>
+                                    );
+                                })}
+                            </div>
+
+                            {hasMorePhotos && (
+                                <div
+                                    ref={loadMoreSentinelRef}
+                                    className="flex flex-col items-center justify-center gap-3 pb-16 pt-2"
+                                >
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            setVisibleCount((prev) =>
+                                                Math.min(prev + PAGE_SIZE, filteredPhotos.length)
+                                            )
+                                        }
+                                        className="px-6 py-3 rounded-xl border border-[#C9A96E]/30 bg-[#0E0E0E] hover:border-[#C9A96E] hover:bg-[#C9A96E]/10 text-[#C9A96E] text-[10px] font-bold uppercase tracking-widest transition-all cursor-pointer"
+                                    >
+                                        Carregar mais fotos (exibindo {visiblePhotos.length} de {filteredPhotos.length})
+                                    </button>
+                                </div>
+                            )}
+                        </>
                     )}
                 </div>
             </main>
@@ -842,13 +930,16 @@ export default function PhotosGalleryPage() {
 
                         {/* Foto Exibida */}
                         <div className="relative max-w-full max-h-full flex items-center justify-center p-2">
-                            <img
-                                src={currentLightboxPhoto.url}
+                            <AlbumPhotoImage
+                                key={currentLightboxPhoto.id}
+                                photo={currentLightboxPhoto}
+                                variant="preview"
                                 alt={
                                     currentLightboxPhoto.title ||
                                     "Foto em Alta Resolução"
                                 }
-                                className="max-h-[82vh] max-w-[90vw] object-contain rounded-lg shadow-2xl border border-white/5"
+                                loadPriority="high"
+                                className="max-h-[82vh] max-w-[90vw] w-auto h-auto object-contain rounded-lg shadow-2xl border border-white/5"
                             />
                         </div>
 

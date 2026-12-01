@@ -3,8 +3,14 @@ export type PhotoCategory = "original" | "edited";
 export interface PhotoItem {
   id: string;
   url: string;
+  thumbUrl?: string;
+  previewUrl?: string;
   title: string;
   category: PhotoCategory;
+}
+
+export function isPhotoOptimized(photo: PhotoItem): boolean {
+  return Boolean(photo.thumbUrl && photo.previewUrl);
 }
 
 export function normalizePhotoCategory(value: unknown): PhotoCategory {
@@ -53,8 +59,20 @@ export function normalizePhotoAlbum(rawAlbum: unknown): PhotoItem[] {
           ? record.title.trim()
           : `Foto ${idx + 1}`;
       const category = normalizePhotoCategory(record.category);
+      const thumbUrl =
+        typeof record.thumbUrl === "string" && record.thumbUrl.trim()
+          ? record.thumbUrl.trim()
+          : undefined;
+      const previewUrl =
+        typeof record.previewUrl === "string" && record.previewUrl.trim()
+          ? record.previewUrl.trim()
+          : undefined;
 
-      normalized.push({ id, url, title, category });
+      const normalizedItem: PhotoItem = { id, url, title, category };
+      if (thumbUrl) normalizedItem.thumbUrl = thumbUrl;
+      if (previewUrl) normalizedItem.previewUrl = previewUrl;
+
+      normalized.push(normalizedItem);
     }
   }
 
