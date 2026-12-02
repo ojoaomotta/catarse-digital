@@ -14,6 +14,7 @@ import {
     isDirectVideoUrl,
     normalizeExtrasData,
 } from "@/app/lib/extras";
+import { buildDownloadHref } from "@/app/lib/download";
 
 const ReactPlayer = dynamic(() => import("react-player"), {
     ssr: false,
@@ -44,8 +45,20 @@ export default function ExtrasPage() {
     const [loading, setLoading] = useState(true);
 
     const [activeVideo, setActiveVideo] = useState<ExtraVideoItem | null>(null);
-    const [downloadingUrl, setDownloadingUrl] = useState<string | null>(null);
-    const [downloadProgress, setDownloadProgress] = useState(0);
+    const [downloadedVideoUrl, setDownloadedVideoUrl] = useState<string | null>(
+        null
+    );
+    const downloadFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+        null
+    );
+
+    useEffect(() => {
+        return () => {
+            if (downloadFeedbackTimerRef.current) {
+                clearTimeout(downloadFeedbackTimerRef.current);
+            }
+        };
+    }, []);
 
     const dialogRef = useRef<HTMLDialogElement | null>(null);
     const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -141,66 +154,14 @@ export default function ExtrasPage() {
         setActiveVideo(null);
     }, []);
 
-    const handleDownloadVideo = async (
-        item: ExtraVideoItem,
-        e?: React.MouseEvent
-    ) => {
-        if (e) e.stopPropagation();
-        if (!item.video_url || downloadingUrl) return;
-
-        setDownloadingUrl(item.video_url);
-        setDownloadProgress(0);
-
-        try {
-            const response = await fetch(item.video_url);
-            if (!response.ok) throw new Error("Erro de rede");
-
-            const contentLength = response.headers.get("content-length");
-            const totalBytes = contentLength ? parseInt(contentLength, 10) : 0;
-            const rawName = decodeURIComponent(
-                item.video_url.split("/").pop()?.split("?")[0] || ""
-            );
-            const fallbackName = `${
-                (item.title || "video-extra")
-                    .toLowerCase()
-                    .replace(/[^a-z0-9-_]+/gi, "-")
-            }.mp4`;
-            const filename = rawName || fallbackName;
-
-            let blob: Blob;
-            if (totalBytes > 0 && response.body) {
-                const reader = response.body.getReader();
-                const chunks: Uint8Array<ArrayBuffer>[] = [];
-                let loadedBytes = 0;
-
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    chunks.push(value);
-                    loadedBytes += value.length;
-                    setDownloadProgress(
-                        Math.round((loadedBytes / totalBytes) * 100)
-                    );
-                }
-                blob = new Blob(chunks);
-            } else {
-                blob = await response.blob();
-            }
-
-            const blobUrl = window.URL.createObjectURL(blob);
-            const link = document.createElement("a");
-            link.href = blobUrl;
-            link.download = filename;
-            document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-            window.URL.revokeObjectURL(blobUrl);
-        } catch {
-            window.open(item.video_url, "_blank", "noopener,noreferrer");
-        } finally {
-            setDownloadingUrl(null);
-            setDownloadProgress(0);
+    const markDownloadStarted = (videoUrl: string) => {
+        setDownloadedVideoUrl(videoUrl);
+        if (downloadFeedbackTimerRef.current) {
+            clearTimeout(downloadFeedbackTimerRef.current);
         }
+        downloadFeedbackTimerRef.current = setTimeout(() => {
+            setDownloadedVideoUrl((prev) => (prev === videoUrl ? null : prev));
+        }, 4000);
     };
 
     const isUnlocked = Boolean(clientInfo?.extras_unlocked);
@@ -284,8 +245,15 @@ export default function ExtrasPage() {
                     const item = extras[0];
                     const canDownload =
                         isUnlocked && isDirectVideoUrl(item.video_url);
-                    const isDownloadingThis =
-                        downloadingUrl === item.video_url;
+                    const downloadInfo = canDownload
+                        ? buildDownloadHref(
+                              item.video_url,
+                              item.title || "video-extra",
+                              "mp4"
+                          )
+                        : null;
+                    const isStartedThis =
+                        downloadedVideoUrl === item.video_url;
 
                     return (
                         <div className="w-full max-w-3xl mx-auto z-10">
@@ -406,33 +374,62 @@ export default function ExtrasPage() {
                                                     Assistir Vídeo
                                                 </button>
 
-                                                {canDownload && (
-                                                    <button
-                                                        type="button"
-                                                        disabled={Boolean(downloadingUrl)}
-                                                        onClick={(e) => handleDownloadVideo(item, e)}
-                                                        className="px-5 py-3.5 border border-white/20 text-white hover:border-catarse-gold hover:text-catarse-gold font-bold text-xs uppercase tracking-widest rounded-lg transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                                                {downloadInfo && (
+                                                    <a
+                                                        href={downloadInfo.href}
+                                                        target={
+                                                            downloadInfo.isExternal
+                                                                ? "_blank"
+                                                                : undefined
+                                                        }
+                                                        rel={
+                                                            downloadInfo.isExternal
+                                                                ? "noreferrer"
+                                                                : undefined
+                                                        }
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            markDownloadStarted(
+                                                                item.video_url
+                                                            );
+                                                        }}
+                                                        className="px-5 py-3.5 border border-white/20 text-white hover:border-catarse-gold hover:text-catarse-gold font-bold text-xs uppercase tracking-widest rounded-lg transition-all flex items-center gap-2 cursor-pointer"
                                                     >
-                                                        <svg
-                                                            xmlns="http://www.w3.org/2000/svg"
-                                                            fill="none"
-                                                            viewBox="0 0 24 24"
-                                                            strokeWidth={1.8}
-                                                            stroke="currentColor"
-                                                            className="w-4 h-4"
-                                                        >
-                                                            <path
-                                                                strokeLinecap="round"
-                                                                strokeLinejoin="round"
-                                                                d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3"
-                                                            />
-                                                        </svg>
-                                                        {isDownloadingThis
-                                                            ? downloadProgress > 0
-                                                                ? `Baixando ${downloadProgress}%`
-                                                                : "Baixando..."
+                                                        {isStartedThis ? (
+                                                            <svg
+                                                                xmlns="http://www.w3.org/2000/svg"
+                                                                fill="none"
+                                                                viewBox="0 0 24 24"
+                                                                strokeWidth={2}
+                                                                stroke="currentColor"
+                                                                className="w-4 h-4 text-catarse-gold"
+                                                            >
+                                                                <path
+                                                                    strokeLinecap="round"
+                                                                    strokeLinejoin="round"
+                                                                    d="m4.5 12.75 6 6 9-13.5"
+                                                                />
+                                                            </svg>
+                                                        ) : (
+                                                            <svg
+                                                                xmlns="http://www.w3.org/2000/svg"
+                                                                fill="none"
+                                                                viewBox="0 0 24 24"
+                                                                strokeWidth={1.8}
+                                                                stroke="currentColor"
+                                                                className="w-4 h-4"
+                                                            >
+                                                                <path
+                                                                    strokeLinecap="round"
+                                                                    strokeLinejoin="round"
+                                                                    d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3"
+                                                                />
+                                                            </svg>
+                                                        )}
+                                                        {isStartedThis
+                                                            ? "Download Iniciado"
                                                             : "Baixar Vídeo"}
-                                                    </button>
+                                                    </a>
                                                 )}
                                             </div>
                                         ) : (
@@ -456,8 +453,15 @@ export default function ExtrasPage() {
                         const isLocked = !isUnlocked;
                         const canDownload =
                             isUnlocked && isDirectVideoUrl(item.video_url);
-                        const isDownloadingThis =
-                            downloadingUrl === item.video_url;
+                        const downloadInfo = canDownload
+                            ? buildDownloadHref(
+                                  item.video_url,
+                                  item.title || `extra-${index + 1}`,
+                                  "mp4"
+                              )
+                            : null;
+                        const isStartedThis =
+                            downloadedVideoUrl === item.video_url;
 
                         return (
                             <div
@@ -516,22 +520,48 @@ export default function ExtrasPage() {
                                     </div>
                                 ) : (
                                     <>
-                                        {canDownload && (
-                                            <button
-                                                type="button"
-                                                disabled={Boolean(downloadingUrl)}
-                                                onClick={(e) =>
-                                                    handleDownloadVideo(item, e)
+                                        {downloadInfo && (
+                                            <a
+                                                href={downloadInfo.href}
+                                                target={
+                                                    downloadInfo.isExternal
+                                                        ? "_blank"
+                                                        : undefined
                                                 }
-                                                className="absolute top-3 right-3 z-20 p-2.5 rounded-full bg-black/70 border border-white/15 text-white/85 hover:bg-catarse-gold hover:text-catarse-moss hover:border-catarse-gold transition-all cursor-pointer disabled:opacity-50"
+                                                rel={
+                                                    downloadInfo.isExternal
+                                                        ? "noreferrer"
+                                                        : undefined
+                                                }
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    markDownloadStarted(
+                                                        item.video_url
+                                                    );
+                                                }}
+                                                className={`absolute top-3 right-3 z-20 p-2.5 rounded-full bg-black/70 border border-white/15 ${
+                                                    isStartedThis
+                                                        ? "text-catarse-gold border-catarse-gold/50"
+                                                        : "text-white/85"
+                                                } hover:bg-catarse-gold hover:text-catarse-moss hover:border-catarse-gold transition-all cursor-pointer`}
                                                 title="Baixar vídeo"
+                                                aria-label="Baixar vídeo"
                                             >
-                                                {isDownloadingThis ? (
-                                                    <span className="text-[9px] font-mono font-bold px-1">
-                                                        {downloadProgress > 0
-                                                            ? `${downloadProgress}%`
-                                                            : "..."}
-                                                    </span>
+                                                {isStartedThis ? (
+                                                    <svg
+                                                        xmlns="http://www.w3.org/2000/svg"
+                                                        fill="none"
+                                                        viewBox="0 0 24 24"
+                                                        strokeWidth={2}
+                                                        stroke="currentColor"
+                                                        className="w-4 h-4"
+                                                    >
+                                                        <path
+                                                            strokeLinecap="round"
+                                                            strokeLinejoin="round"
+                                                            d="m4.5 12.75 6 6 9-13.5"
+                                                        />
+                                                    </svg>
                                                 ) : (
                                                     <svg
                                                         xmlns="http://www.w3.org/2000/svg"
@@ -548,7 +578,7 @@ export default function ExtrasPage() {
                                                         />
                                                     </svg>
                                                 )}
-                                            </button>
+                                            </a>
                                         )}
 
                                         {item.video_url && (
@@ -644,39 +674,76 @@ export default function ExtrasPage() {
                             </div>
 
                             <div className="flex items-center gap-2 shrink-0">
-                                {isDirectVideoUrl(activeVideo.video_url) && (
-                                    <button
-                                        type="button"
-                                        disabled={Boolean(downloadingUrl)}
-                                        onClick={(e) =>
-                                            handleDownloadVideo(activeVideo, e)
-                                        }
-                                        className="px-4 py-2 rounded-full bg-catarse-gold text-catarse-moss font-bold text-[10px] uppercase tracking-widest hover:bg-white transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                                    >
-                                        <svg
-                                            xmlns="http://www.w3.org/2000/svg"
-                                            fill="none"
-                                            viewBox="0 0 24 24"
-                                            strokeWidth={2}
-                                            stroke="currentColor"
-                                            className="w-3.5 h-3.5"
-                                        >
-                                            <path
-                                                strokeLinecap="round"
-                                                strokeLinejoin="round"
-                                                d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3"
-                                            />
-                                        </svg>
-                                        <span>
-                                            {downloadingUrl ===
-                                            activeVideo.video_url
-                                                ? downloadProgress > 0
-                                                    ? `Baixando ${downloadProgress}%`
-                                                    : "Baixando..."
-                                                : "Baixar"}
-                                        </span>
-                                    </button>
-                                )}
+                                {isDirectVideoUrl(activeVideo.video_url) &&
+                                    (() => {
+                                        const downloadInfo = buildDownloadHref(
+                                            activeVideo.video_url,
+                                            activeVideo.title || "video-extra",
+                                            "mp4"
+                                        );
+                                        const isStartedThis =
+                                            downloadedVideoUrl ===
+                                            activeVideo.video_url;
+
+                                        return (
+                                            <a
+                                                href={downloadInfo.href}
+                                                target={
+                                                    downloadInfo.isExternal
+                                                        ? "_blank"
+                                                        : undefined
+                                                }
+                                                rel={
+                                                    downloadInfo.isExternal
+                                                        ? "noreferrer"
+                                                        : undefined
+                                                }
+                                                onClick={() =>
+                                                    markDownloadStarted(
+                                                        activeVideo.video_url
+                                                    )
+                                                }
+                                                className="px-4 py-2 rounded-full bg-catarse-gold text-catarse-moss font-bold text-[10px] uppercase tracking-widest hover:bg-white transition-all flex items-center gap-1.5 cursor-pointer"
+                                            >
+                                                {isStartedThis ? (
+                                                    <svg
+                                                        xmlns="http://www.w3.org/2000/svg"
+                                                        fill="none"
+                                                        viewBox="0 0 24 24"
+                                                        strokeWidth={2.2}
+                                                        stroke="currentColor"
+                                                        className="w-3.5 h-3.5"
+                                                    >
+                                                        <path
+                                                            strokeLinecap="round"
+                                                            strokeLinejoin="round"
+                                                            d="m4.5 12.75 6 6 9-13.5"
+                                                        />
+                                                    </svg>
+                                                ) : (
+                                                    <svg
+                                                        xmlns="http://www.w3.org/2000/svg"
+                                                        fill="none"
+                                                        viewBox="0 0 24 24"
+                                                        strokeWidth={2}
+                                                        stroke="currentColor"
+                                                        className="w-3.5 h-3.5"
+                                                    >
+                                                        <path
+                                                            strokeLinecap="round"
+                                                            strokeLinejoin="round"
+                                                            d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3"
+                                                        />
+                                                    </svg>
+                                                )}
+                                                <span>
+                                                    {isStartedThis
+                                                        ? "Iniciado"
+                                                        : "Baixar"}
+                                                </span>
+                                            </a>
+                                        );
+                                    })()}
 
                                 <button
                                     type="button"

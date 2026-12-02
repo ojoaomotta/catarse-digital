@@ -7,6 +7,7 @@ import { useRouter } from "next/navigation";
 import { createClient } from "@supabase/supabase-js";
 import dynamic from 'next/dynamic';
 import { normalizeR2PublicUrl } from "@/app/lib/r2-url";
+import { buildDownloadHref } from "@/app/lib/download";
 
 const ReactPlayer = dynamic(() => import('react-player'), { ssr: false }) as any;
 
@@ -63,67 +64,33 @@ export default function PremierePage() {
         fetchData();
     }, [router]);
 
-    // Estados e função para download via JavaScript (CORS habilitado no Cloudflare R2)
-    const [downloading, setDownloading] = useState(false);
-    const [downloadProgress, setDownloadProgress] = useState(0);
+    const [downloadStarted, setDownloadStarted] = useState(false);
+    const downloadFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-    const handleDownload = async (e: React.MouseEvent) => {
-        e.preventDefault();
-        if (!user?.download_url || downloading) return;
-
-        setDownloading(true);
-        setDownloadProgress(0);
-
-        try {
-            const response = await fetch(user.download_url);
-            if (!response.ok) throw new Error("Erro de rede");
-            
-            const contentLength = response.headers.get("content-length");
-            const totalBytes = contentLength ? parseInt(contentLength, 10) : 0;
-            
-            if (totalBytes > 0 && response.body) {
-                const reader = response.body.getReader();
-                let loadedBytes = 0;
-                const chunks = [];
-                
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    chunks.push(value);
-                    loadedBytes += value.length;
-                    setDownloadProgress(Math.round((loadedBytes / totalBytes) * 100));
-                }
-                
-                const blob = new Blob(chunks);
-                const url = window.URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                const filename = user.download_url.split("/").pop() || `${user.project_name || "filme"}.mp4`;
-                a.download = filename;
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-                window.URL.revokeObjectURL(url);
-            } else {
-                const blob = await response.blob();
-                const url = window.URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                const filename = user.download_url.split("/").pop() || `${user.project_name || "filme"}.mp4`;
-                a.download = filename;
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-                window.URL.revokeObjectURL(url);
+    useEffect(() => {
+        return () => {
+            if (downloadFeedbackTimerRef.current) {
+                clearTimeout(downloadFeedbackTimerRef.current);
             }
-        } catch (error) {
-            console.error("Erro no download:", error);
-            // Fallback caso ocorra erro (ex: CORS ou limite de memória)
-            window.open(user.download_url, "_blank");
-        } finally {
-            setDownloading(false);
-            setDownloadProgress(0);
+        };
+    }, []);
+
+    const downloadInfo = user?.download_url
+        ? buildDownloadHref(user.download_url, user.project_name, "mp4")
+        : null;
+
+    const handleDownloadClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
+        if (!downloadInfo || downloadInfo.href === "#") {
+            e.preventDefault();
+            return;
         }
+        setDownloadStarted(true);
+        if (downloadFeedbackTimerRef.current) {
+            clearTimeout(downloadFeedbackTimerRef.current);
+        }
+        downloadFeedbackTimerRef.current = setTimeout(() => {
+            setDownloadStarted(false);
+        }, 4000);
     };
 
     // Controle de Tela Cheia Customizado (Cross-browser com suporte total a Safari/Chrome/Firefox/iOS)
@@ -369,16 +336,17 @@ export default function PremierePage() {
                 <div className="space-y-4">
                     <h3 className="text-white/40 text-xs uppercase tracking-widest mb-6">Arquivos de Entrega</h3>
                     <a
-                        href={user.download_url || "#"}
-                        onClick={handleDownload}
-                        className={`flex items-center justify-between p-4 border rounded transition-colors group ${(!user.download_url || downloading) ? 'border-white/5 bg-[#C9A96E]/5 cursor-not-allowed opacity-50' : 'border-white/20 hover:border-catarse-gold hover:bg-white/5 cursor-pointer'}`}
+                        href={downloadInfo?.href || "#"}
+                        onClick={handleDownloadClick}
+                        target={downloadInfo?.isExternal ? "_blank" : undefined}
+                        rel={downloadInfo?.isExternal ? "noreferrer" : undefined}
+                        className={`flex items-center justify-between p-4 border rounded transition-colors group ${!downloadInfo ? 'border-white/5 bg-[#C9A96E]/5 cursor-not-allowed opacity-50' : 'border-white/20 hover:border-catarse-gold hover:bg-white/5 cursor-pointer'}`}
                     >
                         <div className="flex items-center gap-4">
                             <div className="w-10 h-10 rounded bg-white/10 flex items-center justify-center text-white group-hover:text-catarse-gold transition-colors">
-                                {downloading ? (
-                                    <svg className="animate-spin h-5 w-5 text-catarse-gold" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                {downloadStarted ? (
+                                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5 text-catarse-gold">
+                                        <path strokeLinecap="round" strokeLinejoin="round" d="m4.5 12.75 6 6 9-13.5" />
                                     </svg>
                                 ) : (
                                     <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5">
@@ -388,10 +356,10 @@ export default function PremierePage() {
                             </div>
                             <div>
                                 <span className="block text-white text-sm font-medium">
-                                    {downloading ? `Baixando... (${downloadProgress}%)` : "Download Original"}
+                                    {downloadStarted ? "Download iniciado no navegador" : "Download Original"}
                                 </span>
                                 <span className="text-white/40 text-xs">
-                                    {downloading ? "Aguarde o carregamento do arquivo" : "Arquivo Master"}
+                                    {downloadStarted ? "Verifique a barra de downloads do seu dispositivo" : "Arquivo Master"}
                                 </span>
                             </div>
                         </div>

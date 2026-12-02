@@ -11,6 +11,7 @@ import {
     PhotoItem,
 } from "@/app/lib/photo-album";
 import { AlbumPhotoImage } from "@/app/components/AlbumPhotoImage";
+import { buildDownloadHref } from "@/app/lib/download";
 
 const supabase = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL || "https://ltvqklvtoufhracpwmor.supabase.co",
@@ -280,32 +281,45 @@ export default function PhotosGalleryPage() {
         }
     };
 
-    // Download Individual em Alta Resolução via Stream Blob
-    const downloadSinglePhoto = async (photo: PhotoItem, e?: React.MouseEvent) => {
+    const downloadFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    useEffect(() => {
+        return () => {
+            if (downloadFeedbackTimerRef.current) {
+                clearTimeout(downloadFeedbackTimerRef.current);
+            }
+        };
+    }, []);
+
+    // Download Individual direto pelo navegador via /api/download
+    const downloadSinglePhoto = (photo: PhotoItem, e?: React.MouseEvent) => {
         if (e) e.stopPropagation();
+        const downloadInfo = buildDownloadHref(
+            photo.url,
+            photo.title || "Catarse-Foto",
+            "jpg"
+        );
+        if (downloadInfo.href === "#") return;
+
         setDownloadingPhotoId(photo.id);
-
-        try {
-            const response = await fetch(photo.url);
-            const blob = await response.blob();
-            const blobUrl = window.URL.createObjectURL(blob);
-
-            const rawTitle = (photo.title || "Catarse-Foto").trim();
-            const hasImageExt = /\.(jpe?g|png|webp|heic)$/i.test(rawTitle);
-
-            const link = document.createElement("a");
-            link.href = blobUrl;
-            link.download = hasImageExt ? rawTitle : `${rawTitle}.jpg`;
-            document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-            window.URL.revokeObjectURL(blobUrl);
-        } catch {
-            // Fallback para o link direto se houver bloqueio de CORS
-            window.open(photo.url, "_blank");
-        } finally {
-            setDownloadingPhotoId(null);
+        if (downloadFeedbackTimerRef.current) {
+            clearTimeout(downloadFeedbackTimerRef.current);
         }
+        downloadFeedbackTimerRef.current = setTimeout(() => {
+            setDownloadingPhotoId((prev) => (prev === photo.id ? null : prev));
+        }, 1500);
+
+        if (downloadInfo.isExternal) {
+            window.open(downloadInfo.href, "_blank", "noopener,noreferrer");
+            return;
+        }
+
+        const link = document.createElement("a");
+        link.href = downloadInfo.href;
+        link.download = downloadInfo.filename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
     };
 
     // Compartilhar Foto (Copiar link ou WhatsApp)
