@@ -6,6 +6,7 @@ import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { createClient } from "@supabase/supabase-js";
 import dynamic from 'next/dynamic';
+import { normalizeR2PublicUrl } from "@/app/lib/r2-url";
 
 const ReactPlayer = dynamic(() => import('react-player'), { ssr: false }) as any;
 
@@ -47,7 +48,16 @@ export default function PremierePage() {
                 .eq("id", parsedUser.id) // Mudou de access_code para id
                 .single();
 
-            setUser(data);
+            const normalizedClient = data
+                ? {
+                    ...data,
+                    video_url: data.video_url ? normalizeR2PublicUrl(data.video_url) : data.video_url,
+                    video_cover: data.video_cover ? normalizeR2PublicUrl(data.video_cover) : data.video_cover,
+                    download_url: data.download_url ? normalizeR2PublicUrl(data.download_url) : data.download_url,
+                }
+                : null;
+
+            setUser(normalizedClient);
             setLoading(false);
         };
         fetchData();

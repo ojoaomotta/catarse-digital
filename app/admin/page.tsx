@@ -12,6 +12,14 @@ import {
 } from "@/app/lib/photo-album";
 import { generateOptimizedVariants } from "@/app/lib/image-optimizer";
 import { AlbumPhotoImage } from "@/app/components/AlbumPhotoImage";
+import { isPrivateR2Url, normalizeR2PublicUrl } from "@/app/lib/r2-url";
+import {
+    buildExtrasPayload,
+    DEFAULT_EXTRAS_CONFIG,
+    ExtrasConfig,
+    ExtraVideoItem,
+    normalizeExtrasData,
+} from "@/app/lib/extras";
 
 // Funções auxiliares para parse seguro de JSON vindo do banco de dados (evitando falhas em registros legados)
 const parseJsonIfNeeded = (val: any): any => {
@@ -84,12 +92,21 @@ export default function AdminPanel() {
     const [briefingQuestions, setBriefingQuestions] = useState<{title: string; question: string}[]>([]);
     const [clientBriefingData, setClientBriefingData] = useState<Record<string, string> | null>(null);
 
-    // Fragmentos Ocultos (Extras)
-    const [extras, setExtras] = useState<{title: string; thumb: string; video_url: string; duration: string}[]>([]);
-    const [newExtra, setNewExtra] = useState({title: "", thumb: "", video_url: "", duration: ""});
+    // Conteúdos Extras (Fragmentos Ocultos)
+    const [extras, setExtras] = useState<ExtraVideoItem[]>([]);
+    const [extrasConfig, setExtrasConfig] = useState<ExtrasConfig>({
+        ...DEFAULT_EXTRAS_CONFIG,
+    });
+    const [newExtra, setNewExtra] = useState<ExtraVideoItem>({
+        title: "",
+        thumb: "",
+        video_url: "",
+        duration: "",
+    });
     const [editingExtraIndex, setEditingExtraIndex] = useState<number | null>(null);
     const [extrasUnlocked, setExtrasUnlocked] = useState(false);
     const [savingExtras, setSavingExtras] = useState(false);
+    const [r2ConvertedNotice, setR2ConvertedNotice] = useState(false);
 
     // Portfólio Global (Antes e Depois)
     const [portfolioItems, setPortfolioItems] = useState<any[]>([]);
@@ -215,6 +232,15 @@ export default function AdminPanel() {
         if (data) setClients(data);
     };
 
+    const convertUrlField = (rawValue: string): string => {
+        if (isPrivateR2Url(rawValue)) {
+            setR2ConvertedNotice(true);
+            window.setTimeout(() => setR2ConvertedNotice(false), 3200);
+            return normalizeR2PublicUrl(rawValue);
+        }
+        return rawValue;
+    };
+
     const startEdit = (client: any) => {
         setEditingClient(client);
         setIsCreating(false);
@@ -224,14 +250,17 @@ export default function AdminPanel() {
             password: client.password || "",
             project_name: client.project_name || "",
             status: client.status || "Contrato",
-            video_url: client.video_url || "",
-            video_cover: client.video_cover || "",
-            download_url: client.download_url || "",
+            video_url: normalizeR2PublicUrl(client.video_url || ""),
+            video_cover: normalizeR2PublicUrl(client.video_cover || ""),
+            download_url: normalizeR2PublicUrl(client.download_url || ""),
             contract_url: client.contract_url || ""
         });
         setBriefingQuestions(getSafeArray(client.briefing_questions));
         setClientBriefingData(getSafeObject(client.briefing_data));
-        setExtras(getSafeArray(client.extras));
+
+        const parsedExtras = normalizeExtrasData(client.extras);
+        setExtras(parsedExtras.items);
+        setExtrasConfig(parsedExtras.config);
         setExtrasUnlocked(client.extras_unlocked || false);
         setBriefingEnabled(client.briefing_enabled !== false);
         setExtrasEnabled(client.extras_enabled !== false);
@@ -241,7 +270,7 @@ export default function AdminPanel() {
         setPhotoAlbum(normalizePhotoAlbum(client.photo_album));
         setClientFavoritePhotos(getSafeArray(client.favorite_photos).map(String));
         setOnlyFavoritesFilter(false);
-        setPhotosDownloadUrl(client.photos_download_url || "");
+        setPhotosDownloadUrl(normalizeR2PublicUrl(client.photos_download_url || ""));
         setBatchUploadingCategory(null);
         setBulkPasteCategory(null);
         setBulkUrlsText("");
@@ -261,6 +290,7 @@ export default function AdminPanel() {
         setBriefingQuestions([]);
         setClientBriefingData(null);
         setExtras([]);
+        setExtrasConfig({ ...DEFAULT_EXTRAS_CONFIG });
         setExtrasUnlocked(false);
         setBriefingEnabled(true);
         setExtrasEnabled(true);
@@ -289,15 +319,24 @@ export default function AdminPanel() {
             return;
         }
 
+        const normalizedFormData = {
+            ...formData,
+            video_url: normalizeR2PublicUrl(formData.video_url),
+            video_cover: normalizeR2PublicUrl(formData.video_cover),
+            download_url: normalizeR2PublicUrl(formData.download_url),
+        };
+
         const payload = { 
-            ...formData, 
+            ...normalizedFormData, 
             briefing_questions: briefingQuestions,
             briefing_enabled: briefingEnabled,
             extras_enabled: extrasEnabled,
+            extras: buildExtrasPayload(extrasConfig, extras),
+            extras_unlocked: extrasUnlocked,
             has_video: hasVideo,
             has_photos: hasPhotos,
             photo_album: photoAlbum,
-            photos_download_url: photosDownloadUrl
+            photos_download_url: normalizeR2PublicUrl(photosDownloadUrl)
         };
 
         if (editingClient) {
@@ -544,10 +583,16 @@ export default function AdminPanel() {
 
     const handleBulkUrlAdd = (category: PhotoCategory) => {
         if (!bulkUrlsText.trim()) return;
+        const hadPrivateR2 = isPrivateR2Url(bulkUrlsText);
         const urls = bulkUrlsText
             .split(/[\n,]+/)
-            .map(u => u.trim())
+            .map(u => normalizeR2PublicUrl(u))
             .filter(u => u.length > 5 && (u.startsWith("http://") || u.startsWith("https://")));
+
+        if (hadPrivateR2) {
+            setR2ConvertedNotice(true);
+            window.setTimeout(() => setR2ConvertedNotice(false), 3200);
+        }
 
         if (urls.length === 0) {
             alert("Nenhuma URL válida encontrada. Verifique se começam com http:// ou https://");
@@ -595,21 +640,29 @@ export default function AdminPanel() {
         }
     };
 
-    // 4. Fragmentos Ocultos (Extras)
+    // 4. Conteúdos Extras
     const saveExtras = async () => {
         if (!editingClient) return;
         setSavingExtras(true);
+        const payloadExtras = buildExtrasPayload(extrasConfig, extras);
+
         const { error } = await supabase
             .from("clients")
-            .update({ extras, extras_unlocked: extrasUnlocked })
+            .update({
+                extras: payloadExtras,
+                extras_unlocked: extrasUnlocked,
+                extras_enabled: extrasEnabled,
+            })
             .eq("id", editingClient.id);
 
         setSavingExtras(false);
         if (!error) {
-            alert("Fragmentos ocultos salvos com sucesso!");
+            setExtras(payloadExtras.items);
+            setExtrasConfig(payloadExtras.config);
+            alert("Configurações e vídeos extras salvos com sucesso!");
             fetchClients();
         } else {
-            alert("Erro ao salvar fragmentos: " + error.message);
+            alert("Erro ao salvar extras: " + error.message);
         }
     };
 
@@ -628,7 +681,7 @@ export default function AdminPanel() {
         try {
             const { error: uploadError } = await supabase.storage
                 .from(bucket)
-                .upload(filePath, file);
+                .upload(filePath, file, { cacheControl: "31536000" });
 
             if (uploadError) {
                 throw uploadError;
@@ -638,6 +691,8 @@ export default function AdminPanel() {
 
             if (isPortfolio) {
                 setNewPortfolioItem(prev => ({ ...prev, [field]: data.publicUrl }));
+            } else if (field === "extra_thumb") {
+                setNewExtra(prev => ({ ...prev, thumb: data.publicUrl }));
             } else {
                 setFormData(prev => ({ ...prev, [field]: data.publicUrl }));
             }
@@ -1029,6 +1084,13 @@ export default function AdminPanel() {
             {/* Background Film Grain Overlay */}
             <div className="fixed inset-0 pointer-events-none opacity-40 bg-grain mix-blend-overlay z-0"></div>
 
+            {/* NOTIFICAÇÃO DE CONVERSÃO AUTOMÁTICA R2 */}
+            {r2ConvertedNotice && (
+                <div className="fixed bottom-6 right-6 z-50 bg-emerald-500 text-black font-bold text-xs px-4 py-3 rounded-xl shadow-2xl flex items-center gap-2">
+                    <span>✓ Link privado do Cyberduck convertido automaticamente para link público R2</span>
+                </div>
+            )}
+
             {/* HEADER GERAL */}
             <header className="bg-black/90 border-b border-white/5 p-4 md:p-6 flex flex-col md:flex-row justify-between items-center sticky top-0 z-50 gap-4 relative z-10 backdrop-blur-md">
                 <div className="flex items-center gap-4 w-full md:w-auto justify-between md:justify-start">
@@ -1305,14 +1367,14 @@ export default function AdminPanel() {
                                                 
                                                 <div className="space-y-1.5">
                                                     <label className="text-[10px] uppercase tracking-wider text-white/40 block ml-1">Link do Filme (4K MP4 Cloudflare R2 ou Youtube)</label>
-                                                    <input className="w-full bg-[#050505] border border-white/10 p-3 rounded-lg text-white text-sm focus:border-[#C9A96E] focus:outline-none transition-all duration-200" value={formData.video_url} onChange={e => setFormData({ ...formData, video_url: e.target.value })} placeholder="https://pub-xxxx.r2.dev/video-noivos.mp4" />
+                                                    <input className="w-full bg-[#050505] border border-white/10 p-3 rounded-lg text-white text-sm focus:border-[#C9A96E] focus:outline-none transition-all duration-200" value={formData.video_url} onChange={e => setFormData({ ...formData, video_url: convertUrlField(e.target.value) })} placeholder="https://pub-xxxx.r2.dev/video-noivos.mp4" />
                                                 </div>
 
                                                 {/* COVER IMAGE UPLOADER */}
                                                 <div className="space-y-2">
                                                     <label className="text-[10px] uppercase tracking-wider text-white/40 block ml-1">Capa da Estreia (Poster / Thumbnail)</label>
                                                     <div className="flex flex-col sm:flex-row gap-3">
-                                                        <input className="flex-1 bg-[#050505] border border-white/10 p-3 rounded-lg text-white text-sm focus:border-[#C9A96E] focus:outline-none transition-all duration-200" value={formData.video_cover} onChange={e => setFormData({ ...formData, video_cover: e.target.value })} placeholder="https://pub-xxxx.r2.dev/thumbnail.jpg" />
+                                                        <input className="flex-1 bg-[#050505] border border-white/10 p-3 rounded-lg text-white text-sm focus:border-[#C9A96E] focus:outline-none transition-all duration-200" value={formData.video_cover} onChange={e => setFormData({ ...formData, video_cover: convertUrlField(e.target.value) })} placeholder="https://pub-xxxx.r2.dev/thumbnail.jpg" />
                                                         <div className="relative flex items-center justify-center">
                                                             <input
                                                                 type="file"
@@ -1339,7 +1401,7 @@ export default function AdminPanel() {
 
                                                 <div className="space-y-1.5">
                                                     <label className="text-[10px] uppercase tracking-wider text-white/40 block ml-1">Link de Download (Master Original 4K)</label>
-                                                    <input className="w-full bg-[#050505] border border-white/10 p-3 rounded-lg text-white text-sm focus:border-[#C9A96E] focus:outline-none transition-all duration-200" value={formData.download_url} onChange={e => setFormData({ ...formData, download_url: e.target.value })} placeholder="https://pub-xxxx.r2.dev/master-4k.mp4" />
+                                                    <input className="w-full bg-[#050505] border border-white/10 p-3 rounded-lg text-white text-sm focus:border-[#C9A96E] focus:outline-none transition-all duration-200" value={formData.download_url} onChange={e => setFormData({ ...formData, download_url: convertUrlField(e.target.value) })} placeholder="https://pub-xxxx.r2.dev/master-4k.mp4" />
                                                 </div>
                                             </div>
                                         )}
@@ -1451,7 +1513,7 @@ export default function AdminPanel() {
                                                         <input
                                                             className="w-full bg-[#050505] border border-white/10 p-3 rounded-lg text-white text-sm focus:border-[#C9A96E] focus:outline-none transition-all duration-200"
                                                             value={photosDownloadUrl}
-                                                            onChange={e => setPhotosDownloadUrl(e.target.value)}
+                                                            onChange={e => setPhotosDownloadUrl(convertUrlField(e.target.value))}
                                                             placeholder="https://pub-xxxx.r2.dev/album-completo-noivos.zip"
                                                         />
                                                     </div>
@@ -1594,68 +1656,314 @@ export default function AdminPanel() {
 
                                     </form>
 
-                                    {/* SEÇÃO EXTRA: FRAGMENTOS OCULTOS (SÓ PARA CLIENTES EXISTENTES) */}
-                                    {editingClient && (
-                                        <div className="bg-[#0e0e0e]/80 border border-white/5 rounded-xl p-6 space-y-6">
-                                            <div className="flex justify-between items-center border-b border-white/5 pb-2 flex-wrap gap-3">
+                                    {/* SEÇÃO EXTRA: CONTEÚDOS EXTRAS PERSONALIZÁVEIS */}
+                                    {extrasEnabled && (
+                                        <div className="bg-[#0e0e0e]/80 border border-[#C9A96E]/25 rounded-xl p-6 space-y-6">
+                                            <div className="flex justify-between items-center border-b border-white/5 pb-3 flex-wrap gap-3">
                                                 <div className="space-y-0.5">
-                                                    <h3 className="text-white text-xs uppercase tracking-widest">Fragmentos Ocultos (Extras)</h3>
-                                                    <p className="text-[10px] text-white/40">Cenas extras liberadas após aprovação</p>
+                                                    <h3 className="text-[#C9A96E] text-xs uppercase tracking-widest font-bold">
+                                                        ✨ Conteúdos Extras ({extras.length})
+                                                    </h3>
+                                                    <p className="text-[10px] text-white/40">
+                                                        Edite textos, botão de ação/valor e vídeos exibidos na aba Extras do cliente
+                                                    </p>
                                                 </div>
                                                 <label className="flex items-center gap-3 cursor-pointer">
-                                                    <span className="text-[10px] uppercase tracking-wider text-white/50">Acesso Liberado</span>
+                                                    <span className="text-[10px] uppercase tracking-wider text-white/60">
+                                                        Acesso Liberado
+                                                    </span>
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={extrasUnlocked}
+                                                        onChange={e => setExtrasUnlocked(e.target.checked)}
+                                                        className="hidden"
+                                                    />
                                                     <div
                                                         className={`relative w-10 h-5 rounded-full transition-colors ${extrasUnlocked ? 'bg-[#C9A96E]' : 'bg-white/10'}`}
-                                                        onClick={() => setExtrasUnlocked(v => !v)}
                                                     >
                                                         <div className={`absolute top-0.5 w-4 h-4 bg-white rounded-full shadow transition-all ${extrasUnlocked ? 'left-5' : 'left-0.5'}`} />
                                                     </div>
                                                 </label>
                                             </div>
 
-                                            {/* Adicionar ou Editar Fragmento */}
-                                            <div className="bg-black/40 p-4 rounded-lg border border-white/5 space-y-3">
-                                                <h4 className="text-[#C9A96E] text-[10px] uppercase tracking-wider font-bold">
-                                                    {editingExtraIndex !== null ? "Editando Fragmento" : "Novo Fragmento"}
+                                            {/* 1. TEXTOS DA PÁGINA & CARD DO CLIENTE */}
+                                            <div className="bg-black/35 p-4 rounded-xl border border-white/5 space-y-3">
+                                                <h4 className="text-white/80 text-[10px] uppercase tracking-widest font-bold border-b border-white/5 pb-2">
+                                                    1. Textos da Página de Extras
                                                 </h4>
-                                                
-                                                <input className="w-full bg-[#050505] border border-white/10 p-2.5 rounded text-white text-xs focus:border-[#C9A96E] focus:outline-none" placeholder="Título (Ex: Cenas Cortadas - Pista)" value={newExtra.title} onChange={e => setNewExtra(p => ({ ...p, title: e.target.value }))} />
-                                                
-                                                <div className="grid grid-cols-2 gap-2">
-                                                    <input className="w-full bg-[#050505] border border-white/10 p-2.5 rounded text-white text-xs focus:border-[#C9A96E] focus:outline-none" placeholder="Duração (Ex: 3m 45s)" value={newExtra.duration} onChange={e => setNewExtra(p => ({ ...p, duration: e.target.value }))} />
-                                                    <input className="w-full bg-[#050505] border border-white/10 p-2.5 rounded text-white text-xs focus:border-[#C9A96E] focus:outline-none" placeholder="URL Thumbnail (.jpg)" value={newExtra.thumb} onChange={e => setNewExtra(p => ({ ...p, thumb: e.target.value }))} />
+                                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                                    <div className="space-y-1">
+                                                        <label className="text-[9px] uppercase tracking-wider text-white/40 block ml-1">
+                                                            Selo Superior / Categoria
+                                                        </label>
+                                                        <input
+                                                            className="w-full bg-[#050505] border border-white/10 p-2.5 rounded-lg text-white text-xs focus:border-[#C9A96E] focus:outline-none"
+                                                            placeholder="Ex: Cenas Deletadas, Reels, Bônus..."
+                                                            value={extrasConfig.badge}
+                                                            onChange={e => setExtrasConfig(prev => ({ ...prev, badge: e.target.value }))}
+                                                        />
+                                                    </div>
+                                                    <div className="space-y-1">
+                                                        <label className="text-[9px] uppercase tracking-wider text-white/40 block ml-1">
+                                                            Título Principal
+                                                        </label>
+                                                        <input
+                                                            className="w-full bg-[#050505] border border-white/10 p-2.5 rounded-lg text-white text-xs focus:border-[#C9A96E] focus:outline-none"
+                                                            placeholder="Ex: Fragmentos Ocultos, Versão Vertical..."
+                                                            value={extrasConfig.title}
+                                                            onChange={e => setExtrasConfig(prev => ({ ...prev, title: e.target.value }))}
+                                                        />
+                                                    </div>
+                                                </div>
+                                                <div className="space-y-1">
+                                                    <label className="text-[9px] uppercase tracking-wider text-white/40 block ml-1">
+                                                        Descrição da Página
+                                                    </label>
+                                                    <textarea
+                                                        rows={2}
+                                                        className="w-full bg-[#050505] border border-white/10 p-2.5 rounded-lg text-white text-xs resize-none focus:border-[#C9A96E] focus:outline-none"
+                                                        placeholder="Descreva os vídeos extras para o cliente (ou deixe vazio para ocultar)..."
+                                                        value={extrasConfig.description}
+                                                        onChange={e => setExtrasConfig(prev => ({ ...prev, description: e.target.value }))}
+                                                    />
+                                                </div>
+                                            </div>
+
+                                            {/* 2. CONFIGURAÇÃO DO BOTÃO DE AÇÃO (VALOR / CONTATO / DESATIVAR) */}
+                                            <div className="bg-black/35 p-4 rounded-xl border border-white/5 space-y-4">
+                                                <div className="flex items-center justify-between gap-3 border-b border-white/5 pb-2.5">
+                                                    <div className="space-y-0.5">
+                                                        <h4 className="text-white/80 text-[10px] uppercase tracking-widest font-bold">
+                                                            2. Botão de Ação (Valor ou Contato)
+                                                        </h4>
+                                                        <p className="text-[9px] text-white/35">
+                                                            Desative quando os vídeos já estiverem inclusos ou não quiser exibir botão.
+                                                        </p>
+                                                    </div>
+                                                    <label className="flex items-center gap-2.5 cursor-pointer shrink-0">
+                                                        <span className="text-[9px] uppercase tracking-wider text-white/50">
+                                                            {extrasConfig.ctaEnabled ? "Ativo" : "Oculto"}
+                                                        </span>
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={extrasConfig.ctaEnabled}
+                                                            onChange={e => setExtrasConfig(prev => ({ ...prev, ctaEnabled: e.target.checked }))}
+                                                            className="hidden"
+                                                        />
+                                                        <div className={`relative w-10 h-5 rounded-full transition-colors ${extrasConfig.ctaEnabled ? 'bg-[#C9A96E]' : 'bg-white/10'}`}>
+                                                            <div className={`absolute top-0.5 w-4 h-4 bg-white rounded-full shadow transition-all ${extrasConfig.ctaEnabled ? 'left-5' : 'left-0.5'}`} />
+                                                        </div>
+                                                    </label>
+                                                </div>
+
+                                                {extrasConfig.ctaEnabled && (
+                                                    <div className="space-y-3">
+                                                        <div className="grid grid-cols-2 gap-2">
+                                                            <button
+                                                                type="button"
+                                                                onClick={() =>
+                                                                    setExtrasConfig(prev => ({
+                                                                        ...prev,
+                                                                        ctaMode: "price",
+                                                                        ctaText:
+                                                                            prev.ctaText === "Entrar em Contato"
+                                                                                ? DEFAULT_EXTRAS_CONFIG.ctaText
+                                                                                : prev.ctaText,
+                                                                    }))
+                                                                }
+                                                                className={`py-2.5 px-3 rounded-lg border text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
+                                                                    extrasConfig.ctaMode === "price"
+                                                                        ? "bg-[#C9A96E] text-black border-[#C9A96E]"
+                                                                        : "bg-[#050505] text-white/60 border-white/10 hover:text-white"
+                                                                }`}
+                                                            >
+                                                                💰 Botão com Valor
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() =>
+                                                                    setExtrasConfig(prev => ({
+                                                                        ...prev,
+                                                                        ctaMode: "contact",
+                                                                        ctaText:
+                                                                            prev.ctaText === DEFAULT_EXTRAS_CONFIG.ctaText
+                                                                                ? "Entrar em Contato"
+                                                                                : prev.ctaText,
+                                                                    }))
+                                                                }
+                                                                className={`py-2.5 px-3 rounded-lg border text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
+                                                                    extrasConfig.ctaMode === "contact"
+                                                                        ? "bg-[#C9A96E] text-black border-[#C9A96E]"
+                                                                        : "bg-[#050505] text-white/60 border-white/10 hover:text-white"
+                                                                }`}
+                                                            >
+                                                                💬 Entrar em Contato
+                                                            </button>
+                                                        </div>
+
+                                                        <div className={`grid grid-cols-1 ${extrasConfig.ctaMode === "price" ? "sm:grid-cols-2" : ""} gap-3`}>
+                                                            <div className="space-y-1">
+                                                                <label className="text-[9px] uppercase tracking-wider text-white/40 block ml-1">
+                                                                    Texto do Botão
+                                                                </label>
+                                                                <input
+                                                                    className="w-full bg-[#050505] border border-white/10 p-2.5 rounded-lg text-white text-xs focus:border-[#C9A96E] focus:outline-none"
+                                                                    placeholder={extrasConfig.ctaMode === "contact" ? "Ex: Falar com a Catarse" : "Ex: Desbloquear Galeria Completa"}
+                                                                    value={extrasConfig.ctaText}
+                                                                    onChange={e => setExtrasConfig(prev => ({ ...prev, ctaText: e.target.value }))}
+                                                                />
+                                                            </div>
+
+                                                            {extrasConfig.ctaMode === "price" && (
+                                                                <div className="space-y-1">
+                                                                    <label className="text-[9px] uppercase tracking-wider text-white/40 block ml-1">
+                                                                        Valor Exibido
+                                                                    </label>
+                                                                    <input
+                                                                        className="w-full bg-[#050505] border border-white/10 p-2.5 rounded-lg text-white text-xs focus:border-[#C9A96E] focus:outline-none"
+                                                                        placeholder="Ex: R$ 97,00 (ou deixe vazio)"
+                                                                        value={extrasConfig.ctaPrice}
+                                                                        onChange={e => setExtrasConfig(prev => ({ ...prev, ctaPrice: e.target.value }))}
+                                                                    />
+                                                                </div>
+                                                            )}
+                                                        </div>
+
+                                                        <div className="space-y-1">
+                                                            <label className="text-[9px] uppercase tracking-wider text-white/40 block ml-1">
+                                                                Link ou WhatsApp de Destino (Opcional)
+                                                            </label>
+                                                            <input
+                                                                className="w-full bg-[#050505] border border-white/10 p-2.5 rounded-lg text-white text-xs focus:border-[#C9A96E] focus:outline-none"
+                                                                placeholder="Deixe vazio para usar WhatsApp da Catarse (5522997402760) ou cole https://..."
+                                                                value={extrasConfig.ctaUrl}
+                                                                onChange={e => setExtrasConfig(prev => ({ ...prev, ctaUrl: e.target.value }))}
+                                                            />
+                                                        </div>
+                                                    </div>
+                                                )}
+                                            </div>
+
+                                            {/* 3. ADICIONAR OU EDITAR VÍDEO EXTRA */}
+                                            <div className="bg-black/40 p-4 rounded-xl border border-white/5 space-y-3">
+                                                <div className="flex items-center justify-between">
+                                                    <h4 className="text-[#C9A96E] text-[10px] uppercase tracking-wider font-bold">
+                                                        {editingExtraIndex !== null ? "Editando Vídeo Extra" : "3. Adicionar Novo Vídeo Extra"}
+                                                    </h4>
+                                                    {editingExtraIndex !== null && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setEditingExtraIndex(null);
+                                                                setNewExtra({ title: "", thumb: "", video_url: "", duration: "" });
+                                                            }}
+                                                            className="text-[9px] uppercase tracking-wider text-white/50 hover:text-white cursor-pointer"
+                                                        >
+                                                            Cancelar Edição
+                                                        </button>
+                                                    )}
                                                 </div>
                                                 
-                                                <input className="w-full bg-[#050505] border border-white/10 p-2.5 rounded text-white text-xs focus:border-[#C9A96E] focus:outline-none" placeholder="URL do Vídeo (4K R2 ou Vimeo)" value={newExtra.video_url} onChange={e => setNewExtra(p => ({ ...p, video_url: e.target.value }))} />
+                                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                                    <input
+                                                        className="sm:col-span-2 w-full bg-[#050505] border border-white/10 p-2.5 rounded-lg text-white text-xs focus:border-[#C9A96E] focus:outline-none"
+                                                        placeholder="Título (Ex: Reels Vertical, Cenas Cortadas...)"
+                                                        value={newExtra.title}
+                                                        onChange={e => setNewExtra(p => ({ ...p, title: e.target.value }))}
+                                                    />
+                                                    <input
+                                                        className="w-full bg-[#050505] border border-white/10 p-2.5 rounded-lg text-white text-xs focus:border-[#C9A96E] focus:outline-none"
+                                                        placeholder="Duração (Ex: 1m 20s)"
+                                                        value={newExtra.duration}
+                                                        onChange={e => setNewExtra(p => ({ ...p, duration: e.target.value }))}
+                                                    />
+                                                </div>
+
+                                                <div className="flex flex-col sm:flex-row gap-2">
+                                                    <input
+                                                        className="flex-1 bg-[#050505] border border-white/10 p-2.5 rounded-lg text-white text-xs focus:border-[#C9A96E] focus:outline-none"
+                                                        placeholder="URL Thumbnail / Capa (.jpg)"
+                                                        value={newExtra.thumb}
+                                                        onChange={e => setNewExtra(p => ({ ...p, thumb: convertUrlField(e.target.value) }))}
+                                                    />
+                                                    <div className="relative flex items-center justify-center">
+                                                        <input
+                                                            type="file"
+                                                            id="extra-thumb-upload"
+                                                            accept="image/*"
+                                                            onChange={(e) => handleFileUpload(e, 'extra_thumb', 'images')}
+                                                            className="hidden"
+                                                            disabled={uploading}
+                                                        />
+                                                        <label
+                                                            htmlFor="extra-thumb-upload"
+                                                            className={`bg-white/10 hover:bg-white/20 text-white font-bold text-[10px] uppercase tracking-widest py-2.5 px-4 rounded-lg cursor-pointer transition-all flex items-center justify-center shrink-0 border border-white/10 ${uploading && uploadField === 'extra_thumb' ? 'animate-pulse opacity-50 cursor-wait' : ''}`}
+                                                        >
+                                                            {uploading && uploadField === 'extra_thumb' ? "Enviando..." : "Subir Capa"}
+                                                        </label>
+                                                    </div>
+                                                </div>
+                                                
+                                                <input
+                                                    className="w-full bg-[#050505] border border-white/10 p-2.5 rounded-lg text-white text-xs focus:border-[#C9A96E] focus:outline-none"
+                                                    placeholder="URL do Vídeo (MP4 R2, Cyberduck, YouTube ou Vimeo)"
+                                                    value={newExtra.video_url}
+                                                    onChange={e => setNewExtra(p => ({ ...p, video_url: convertUrlField(e.target.value) }))}
+                                                />
                                                 
                                                 <button
                                                     type="button"
                                                     onClick={() => {
-                                                        if (!newExtra.title) return;
+                                                        if (!newExtra.title.trim()) {
+                                                            alert("Informe um título para o vídeo extra.");
+                                                            return;
+                                                        }
+                                                        const cleanExtra: ExtraVideoItem = {
+                                                            title: newExtra.title.trim(),
+                                                            duration: newExtra.duration.trim(),
+                                                            thumb: normalizeR2PublicUrl(newExtra.thumb),
+                                                            video_url: normalizeR2PublicUrl(newExtra.video_url),
+                                                        };
                                                         if (editingExtraIndex !== null) {
-                                                            setExtras(p => { const u = [...p]; u[editingExtraIndex] = newExtra; return u; });
+                                                            setExtras(p => { const u = [...p]; u[editingExtraIndex] = cleanExtra; return u; });
                                                             setEditingExtraIndex(null);
                                                         } else {
-                                                            setExtras(p => [...p, newExtra]);
+                                                            setExtras(p => [...p, cleanExtra]);
                                                         }
                                                         setNewExtra({ title: "", thumb: "", video_url: "", duration: "" });
                                                     }}
-                                                    className="w-full bg-white/10 hover:bg-[#C9A96E] hover:text-black text-white text-[10px] font-bold uppercase tracking-widest py-2.5 rounded transition-all cursor-pointer"
+                                                    className="w-full bg-white/10 hover:bg-[#C9A96E] hover:text-black text-white text-[10px] font-bold uppercase tracking-widest py-2.5 rounded-lg transition-all cursor-pointer"
                                                 >
-                                                    {editingExtraIndex !== null ? "Salvar Edição" : "+ Adicionar à Lista"}
+                                                    {editingExtraIndex !== null ? "Atualizar Vídeo na Lista" : "+ Adicionar Vídeo à Lista"}
                                                 </button>
                                             </div>
 
-                                            {/* Lista de fragmentos adicionados */}
+                                            {/* Lista de vídeos adicionados */}
                                             <div className="space-y-2">
-                                                {getSafeArray(extras).map((ex, i) => (
+                                                {extras.map((ex, i) => (
                                                     <div key={i} className={`flex items-center justify-between gap-3 p-3 rounded-lg border text-xs ${editingExtraIndex === i ? "bg-[#C9A96E]/5 border-[#C9A96E]/30" : "bg-black/30 border-white/5"}`}>
-                                                        <div className="flex flex-col">
-                                                            <span className="text-white font-medium">{ex?.title || "Sem título"}</span>
-                                                            <span className="text-[#C9A96E] text-[10px] mt-0.5 font-mono">{ex?.duration || ""}</span>
+                                                        <div className="flex items-center gap-3 min-w-0">
+                                                            {ex.thumb ? (
+                                                                <img src={ex.thumb} alt={ex.title} className="w-10 h-12 rounded object-cover border border-white/10 shrink-0" />
+                                                            ) : (
+                                                                <div className="w-10 h-12 rounded bg-zinc-900 border border-white/5 flex items-center justify-center text-[9px] text-white/25 shrink-0">
+                                                                    🎬
+                                                                </div>
+                                                            )}
+                                                            <div className="flex flex-col min-w-0">
+                                                                <span className="text-white font-medium truncate">{ex.title || "Sem título"}</span>
+                                                                <div className="flex items-center gap-2 mt-0.5">
+                                                                    {ex.duration && (
+                                                                        <span className="text-[#C9A96E] text-[10px] font-mono">{ex.duration}</span>
+                                                                    )}
+                                                                    <span className={`text-[9px] font-mono ${ex.video_url ? "text-emerald-400/80" : "text-red-400/80"}`}>
+                                                                        {ex.video_url ? "✓ Vídeo vinculado" : "Sem vídeo"}
+                                                                    </span>
+                                                                </div>
+                                                            </div>
                                                         </div>
-                                                        <div className="flex items-center gap-3">
-                                                            <button type="button" onClick={() => { setNewExtra(ex || { title: "", thumb: "", video_url: "", duration: "" }); setEditingExtraIndex(i); }} className="text-[#C9A96E] hover:text-white text-[10px] uppercase font-bold tracking-wider">Editar</button>
+                                                        <div className="flex items-center gap-3 shrink-0">
+                                                            <button type="button" onClick={() => { setNewExtra(ex); setEditingExtraIndex(i); }} className="text-[#C9A96E] hover:text-white text-[10px] uppercase font-bold tracking-wider cursor-pointer">Editar</button>
                                                             <button
                                                                 type="button"
                                                                 onClick={() => {
@@ -1665,7 +1973,7 @@ export default function AdminPanel() {
                                                                         setNewExtra({ title: "", thumb: "", video_url: "", duration: "" });
                                                                     }
                                                                 }}
-                                                                className="text-red-400 text-[10px] uppercase font-bold tracking-wider"
+                                                                className="text-red-400 text-[10px] uppercase font-bold tracking-wider cursor-pointer"
                                                             >
                                                                 Remover
                                                             </button>
@@ -1674,14 +1982,20 @@ export default function AdminPanel() {
                                                 ))}
                                             </div>
 
-                                            <button
-                                                type="button"
-                                                onClick={saveExtras}
-                                                disabled={savingExtras}
-                                                className="w-full bg-[#C9A96E] text-black py-3 font-bold uppercase text-[10px] tracking-widest rounded-lg hover:bg-white transition-colors disabled:opacity-50 cursor-pointer shadow-lg shadow-[#C9A96E]/5"
-                                            >
-                                                {savingExtras ? "Salvando Fragmentos..." : "Salvar Configurações de Fragmentos"}
-                                            </button>
+                                            {editingClient ? (
+                                                <button
+                                                    type="button"
+                                                    onClick={saveExtras}
+                                                    disabled={savingExtras}
+                                                    className="w-full bg-[#C9A96E] text-black py-3 font-bold uppercase text-[10px] tracking-widest rounded-lg hover:bg-white transition-colors disabled:opacity-50 cursor-pointer shadow-lg shadow-[#C9A96E]/5"
+                                                >
+                                                    {savingExtras ? "Salvando Extras..." : "Salvar Configurações de Extras"}
+                                                </button>
+                                            ) : (
+                                                <p className="text-[10px] text-white/40 text-center italic">
+                                                    Estas configurações de Extras serão salvas junto quando você clicar em &quot;Criar Projeto&quot; acima.
+                                                </p>
+                                            )}
                                         </div>
                                     )}
 

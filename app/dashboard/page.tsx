@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import Image from "next/image";
 import { createClient } from "@supabase/supabase-js";
 import { getPhotoAlbumStats, normalizePhotoAlbum } from "@/app/lib/photo-album";
+import { normalizeExtrasData } from "@/app/lib/extras";
 
 const supabase = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL || "https://ltvqklvtoufhracpwmor.supabase.co",
@@ -76,6 +77,7 @@ export default function Dashboard() {
 
     const currentStepIndex = STEPS.findIndex(s => s.status === user.status);
     const albumStats = getPhotoAlbumStats(normalizePhotoAlbum(user.photo_album));
+    const extrasData = normalizeExtrasData(user.extras);
 
     return (
         <div className="min-h-screen w-full bg-catarse-moss relative flex flex-col">
@@ -279,7 +281,7 @@ export default function Dashboard() {
                                 </p>
                             </button>
 
-                            {/* Botão EXTRAS (Fragmentos Ocultos) */}
+                            {/* Botão EXTRAS (Conteúdo Extra Personalizável) */}
                             {showExtras && (
                                 <button
                                     onClick={() => router.push('/dashboard/extras')}
@@ -287,11 +289,15 @@ export default function Dashboard() {
                                 >
                                     <div className="absolute inset-0 bg-gradient-to-r from-catarse-gold/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-500"></div>
                                     <div>
-                                        <span className="block text-catarse-gold text-xs uppercase tracking-widest mb-2 group-hover:translate-x-1 transition-transform relative z-10">Upsell</span>
-                                        <span className="font-serif italic text-2xl text-white/80 relative z-10">Fragmentos Ocultos</span>
+                                        <span className="block text-catarse-gold text-xs uppercase tracking-widest mb-2 group-hover:translate-x-1 transition-transform relative z-10">
+                                            {extrasData.config.badge || "Extras"}
+                                        </span>
+                                        <span className="font-serif italic text-2xl text-white/80 relative z-10">
+                                            {extrasData.config.title || "Fragmentos Ocultos"}
+                                        </span>
                                     </div>
-                                    <p className="text-white/40 text-xs mt-3 relative z-10 font-light">
-                                        Acesse cenas deletadas e momentos exclusivos que não entraram no corte final.
+                                    <p className="text-white/40 text-xs mt-3 relative z-10 font-light line-clamp-2">
+                                        {extrasData.config.description || "Acesse conteúdos extras e momentos exclusivos do seu projeto."}
                                     </p>
                                 </button>
                             )}
